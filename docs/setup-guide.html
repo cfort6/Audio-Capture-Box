@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Audio Capture Box · Setup and Cloning</title>
+<style>
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #F6F7F9; color: #1B1F24; font: 16px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 820px; margin: 0 auto; padding: 40px 24px 80px; }
+  header { margin-bottom: 28px; }
+  h1 { font-size: 30px; margin: 0 0 4px; }
+  .sub { color: #5B6470; margin: 0; }
+  nav { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 16px; }
+  nav a { text-decoration: none; font-weight: 600; font-size: 14px; color: #1B4F8A; background: #E6EEF8; padding: 6px 12px; border-radius: 8px; }
+  section { background: #FFFFFF; border: 1px solid #E1E4E8; border-radius: 14px; padding: 24px 28px; margin-bottom: 22px; }
+  h2 { font-size: 22px; margin: 0 0 16px; }
+  h3 { font-size: 17px; margin: 26px 0 8px; }
+  h3:first-of-type { margin-top: 4px; }
+  ul, ol { padding-left: 22px; margin: 6px 0 10px; }
+  li { margin: 4px 0; }
+  .code { position: relative; margin: 10px 0 14px; }
+  pre { background: #12161B; color: #E8EAED; border-radius: 10px; padding: 14px 16px; margin: 0; overflow-x: auto; font: 14px/1.55 ui-monospace, Menlo, Consolas, monospace; }
+  .copy { position: absolute; top: 8px; right: 8px; font: 600 12px -apple-system, sans-serif; color: #E8EAED; background: #2C3138; border: 1px solid #3B424B; border-radius: 6px; padding: 4px 9px; cursor: pointer; }
+  .copy:hover { background: #3B424B; }
+  code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 0.92em; background: #EEF0F3; border-radius: 4px; padding: 1px 5px; }
+  .note { background: #FFF7E6; border: 1px solid #F2D9A6; border-radius: 10px; padding: 12px 14px; margin: 12px 0; font-size: 15px; }
+  .ok { background: #EAF7EF; border-color: #B9E2C8; }
+  footer { color: #5B6470; font-size: 13px; text-align: center; margin-top: 30px; }
+  @media print {
+    body { background: #fff; }
+    section { break-inside: avoid-page; border-color: #ccc; }
+    .copy, nav { display: none; }
+    pre { background: #f2f2f2; color: #000; border: 1px solid #ccc; white-space: pre-wrap; }
+  }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>Audio Capture Box</h1>
+  <p class="sub">Setting up an SD card from scratch, and cloning a finished card</p>
+  <nav>
+    <a href="#a">A) Set up from scratch</a>
+    <a href="#update">Updating</a>
+    <a href="#b">B) Clone a card</a>
+    <a href="#trouble">If something goes wrong</a>
+  </nav>
+</header>
+
+<section id="a">
+  <h2>A) Setting up a card from scratch</h2>
+
+  <h3>1. Flash the card (Raspberry Pi Imager on your computer)</h3>
+  <ul>
+    <li><strong>Device:</strong> Raspberry Pi 4. <strong>OS:</strong> Raspberry Pi OS (other) → <strong>Raspberry Pi OS Lite (64-bit)</strong>.</li>
+    <li>Choose <strong>Edit Settings</strong>:
+      <ul>
+        <li><strong>Hostname:</strong> <code>recorder</code></li>
+        <li><strong>Username and password:</strong> your own, or <code>user</code> / <code>1234</code> for units you give away (the Send to computer screen then shows the 1234 hint).</li>
+        <li><strong>Wi-Fi:</strong> your network name and password, and your Wi-Fi country.</li>
+        <li><strong>Services tab:</strong> turn on SSH, with password authentication.</li>
+      </ul>
+    </li>
+    <li>Raspberry Pi Connect is optional; you can leave it off.</li>
+  </ul>
+
+  <h3>2. First boot</h3>
+  <ul>
+    <li>Put the card in the Pi, connect the screen, and power on. Wait 2–3 minutes; it restarts once on its own.</li>
+    <li>From your computer:</li>
+  </ul>
+  <div class="code"><pre>ssh yourname@recorder.local</pre></div>
+
+  <h3>3. Update the Pi</h3>
+  <div class="code"><pre>sudo apt update &amp;&amp; sudo apt full-upgrade -y &amp;&amp; sudo rpi-eeprom-update -a &amp;&amp; sudo reboot</pre></div>
+
+  <h3>4. Get the code and install it</h3>
+  <div class="code"><pre>sudo apt install -y git
+git clone https://github.com/cfort6/Audio-Capture-Box.git
+cd Audio-Capture-Box
+./install.sh</pre></div>
+  <div class="note"><strong>If you're cloning a private fork,</strong> git asks for a login. First run
+    <code>git config --global credential.helper store</code> so it remembers it, then use your GitHub username and a personal access token as the password (nothing shows as you paste).</div>
+  <p><code>install.sh</code> installs the packages and the startup service, lets the app mount USB drives and change Wi-Fi, and turns off the slow startup services.</p>
+
+  <h3>5. Add the boot splash</h3>
+  <div class="code"><pre>./install-splash.sh
+sudo reboot</pre></div>
+  <p>Sets up the Plymouth splash and loads the screen driver early. It stops before changing boot settings if anything fails, so it can't leave the Pi stuck.</p>
+
+  <h3>6. Check it works</h3>
+  <ul>
+    <li>The splash appears about 9 seconds after power-on, and the recorder about 13 seconds after.</li>
+    <li>Plug in the interface; its channels appear within a couple of seconds.</li>
+  </ul>
+</section>
+
+<section id="update">
+  <h2>Updating a unit later</h2>
+  <div class="code"><pre>cd ~/Audio-Capture-Box &amp;&amp; git pull &amp;&amp; sudo systemctl restart audio-capture-box</pre></div>
+  <p>If an update changes <code>install.sh</code> or <code>install-splash.sh</code>, re-run that script too.</p>
+</section>
+
+<section id="b">
+  <h2>B) Cloning a card</h2>
+
+  <h3>1. Finish one Pi completely (the "master")</h3>
+  <p>Follow section A, then test that it records and that the splash works. For units you give away, build the master with <code>user</code> / <code>1234</code>.</p>
+
+  <h3>2. Plug a blank SD card into the master</h3>
+  <p>Use a USB card reader. The new card can be <strong>smaller</strong> than the master's (for example, a 64 GB master onto a 32 GB card). The script copies files, not the whole card, so the new card only needs room for the space actually in use. Check it on the master:</p>
+  <div class="code"><pre>df -h /</pre></div>
+  <p>The <strong>Used</strong> number has to fit on the new card. A fresh setup is typically 4–6 GB. Recordings on the master count too, so move or delete them first if space is tight. If it doesn't fit, the script stops with an error instead of making a broken card. Each clone gets the full space of its own card for recording.</p>
+
+  <h3>3. Run the clone script on the master</h3>
+  <div class="code"><pre>cd ~/Audio-Capture-Box
+git pull
+./clone-to-card.sh</pre></div>
+  <p>It asks three things:</p>
+  <ol>
+    <li><strong>Which drive is the card reader</strong> (usually <code>sda</code>).</li>
+    <li><strong>Confirm erasing it.</strong></li>
+    <li><strong>Whether to remove saved Wi-Fi.</strong> Say <strong>y</strong> for units going to other people.</li>
+  </ol>
+  <p>Each card takes a few minutes. The master isn't changed.</p>
+
+  <h3>What each copy gets</h3>
+  <ul>
+    <li><strong>Everything set up:</strong> recorder, splash, faster startup.</li>
+    <li><strong>None of the master's personal data:</strong> no recordings, Trash, settings, saved git login or command history.</li>
+    <li><strong>Its own identity on first boot:</strong> a name like <code>recorder-XXXX</code> (shown on its Send to computer screen), its own SSH keys and network ID, so several units can share one network.</li>
+  </ul>
+
+  <h3>4. Repeat with the next blank card</h3>
+  <p>No need to run <code>git pull</code> again between cards.</p>
+
+  <h3>Notes for units you give away</h3>
+  <ul>
+    <li><strong>Without saved Wi-Fi,</strong> the new owner connects from the touchscreen: Settings → Wi-Fi → pick a network → type the password.</li>
+    <li><strong>They log in with</strong> <code>user</code> / <code>1234</code>. Suggest they change it with <code>passwd</code>.</li>
+  </ul>
+</section>
+
+<section id="trouble">
+  <h2>If something goes wrong</h2>
+  <h3>The recorder doesn't appear</h3>
+  <div class="code"><pre>journalctl -u audio-capture-box -e</pre></div>
+  <p>Shows the recorder's errors. Other useful commands:</p>
+  <div class="code"><pre>systemctl status audio-capture-box       # is it running?
+sudo systemctl restart audio-capture-box</pre></div>
+
+  <h3>SSH says "REMOTE HOST IDENTIFICATION HAS CHANGED"</h3>
+  <p>Normal after flashing a new card: it has the same name (<code>recorder.local</code>) but a new ID key, so your computer blocks it. Nothing is wrong with the Pi. On your computer, forget the old key and connect again:</p>
+  <div class="code"><pre>ssh-keygen -R recorder.local
+ssh user@recorder.local</pre></div>
+  <p>Type <code>yes</code> when it asks to continue, then the password. If the warning names an IP address, also run <code>ssh-keygen -R</code> with that address (for example <code>ssh-keygen -R 192.168.1.42</code>).</p>
+  <p><strong>Optional, to stop it happening every time you flash a card:</strong> run this once on your computer. It turns off the check for recorder boxes only (<code>recorder.local</code> and clones like <code>recorder-XXXX.local</code>). The trade-off is that your computer can't warn you if something else on your network pretends to be a recorder, which is fine on your home Wi-Fi.</p>
+  <div class="code"><pre>cat &gt;&gt; ~/.ssh/config &lt;&lt;'EOF'
+
+Host recorder*.local
+    StrictHostKeyChecking no
+    UserKnownHostsFile /dev/null
+EOF</pre></div>
+
+  <h3>It hangs on the splash and SSH doesn't connect</h3>
+  <p>Put the card in a computer (the <strong>bootfs</strong> drive) and:</p>
+  <ol>
+    <li>Rename <code>cmdline.txt</code> to <code>cmdline-broken.txt</code>.</li>
+    <li>Duplicate <code>cmdline.txt.before-splash</code> and name the copy exactly <code>cmdline.txt</code>.</li>
+    <li>In <code>config.txt</code>, change <code>auto_initramfs=1</code> to <code>auto_initramfs=0</code>.</li>
+  </ol>
+  <p>The Pi then boots normally without the splash.</p>
+
+  <h3>Wi-Fi</h3>
+  <div class="code"><pre>hostname -I                              # blank = not connected
+nmcli dev status
+sudo nmcli dev wifi connect "Network" password "password"</pre></div>
+</section>
+
+<footer>Audio Capture Box · Chris Fortunato, 2026 · github.com/cfort6/Audio-Capture-Box</footer>
+</main>
+<script>
+document.querySelectorAll('.code').forEach(function (box) {
+  var b = document.createElement('button');
+  b.className = 'copy'; b.type = 'button'; b.textContent = 'Copy';
+  b.addEventListener('click', function () {
+    navigator.clipboard.writeText(box.querySelector('pre').innerText).then(function () {
+      b.textContent = 'Copied'; setTimeout(function () { b.textContent = 'Copy'; }, 1200);
+    });
+  });
+  box.appendChild(b);
+});
+</script>
+</body>
+</html>

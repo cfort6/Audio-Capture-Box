@@ -19,6 +19,9 @@ Built for a Pi 4 with the Waveshare 4.3" DSI touchscreen (800×480), but any
 
 ## Install on the Pi
 
+Full step-by-step instructions, including cloning cards for more units and
+troubleshooting: **[docs/SETUP.md](docs/SETUP.md)**.
+
 On the Pi (over SSH):
 
 ```bash

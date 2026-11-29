@@ -72,6 +72,7 @@
     <li>From your computer:</li>
   </ul>
   <div class="code"><pre>ssh yourname@recorder.local</pre></div>
+  <div class="note"><strong>Tip: if SSH times out,</strong> turn your computer's Wi-Fi off and back on, then try again. Also, the "My IP address is 127.0.1.1" line on the Pi's screen is often printed before Wi-Fi finishes connecting; log in and run <code>hostname -I</code> to see the real address, then try <code>ssh user@</code> followed by that address.</div>
 
   <h3>3. Update the Pi</h3>
   <div class="code"><pre>sudo apt update &amp;&amp; sudo apt full-upgrade -y &amp;&amp; sudo rpi-eeprom-update -a &amp;&amp; sudo reboot</pre></div>
@@ -150,6 +151,14 @@ git pull
   <p>Shows the recorder's errors. Other useful commands:</p>
   <div class="code"><pre>systemctl status audio-capture-box       # is it running?
 sudo systemctl restart audio-capture-box</pre></div>
+
+  <h3>SSH times out</h3>
+  <ol>
+    <li><strong>Turn your computer's Wi-Fi off and back on,</strong> then try again. This fixes it most often.</li>
+    <li>Check the Pi's real address: log in at the Pi with a keyboard and run <code>hostname -I</code>. (The "My IP address is 127.0.1.1" line on its screen is often printed before Wi-Fi connects.) Then try <code>ssh user@</code> followed by that address, for example <code>ssh user@192.168.1.182</code>.</li>
+    <li>If another recorder is also on, both may be called <code>recorder.local</code>; turn one off or use the IP address.</li>
+    <li>Turn off any VPN on your computer, and make sure the computer and the Pi are on the same Wi-Fi network (not a guest network).</li>
+  </ol>
 
   <h3>SSH says "REMOTE HOST IDENTIFICATION HAS CHANGED"</h3>
   <p>Normal after flashing a new card: it has the same name (<code>recorder.local</code>) but a new ID key, so your computer blocks it. Nothing is wrong with the Pi. On your computer, forget the old key and connect again:</p>

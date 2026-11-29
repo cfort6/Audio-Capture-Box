@@ -31,6 +31,11 @@ once on its own. Then, from your computer:
 ssh yourname@recorder.local
 ```
 
+> **Tip: if SSH times out,** turn your computer's Wi-Fi off and back on, then try again.
+> Also, the "My IP address is 127.0.1.1" line on the Pi's screen is often printed before
+> Wi-Fi finishes connecting; log in and run `hostname -I` to see the real address, and try
+> `ssh user@` followed by that address.
+
 ### 3. Update the Pi
 
 ```bash
@@ -140,6 +145,17 @@ journalctl -u audio-capture-box -e        # the recorder's errors
 systemctl status audio-capture-box        # is it running?
 sudo systemctl restart audio-capture-box
 ```
+
+### SSH times out
+
+1. **Turn your computer's Wi-Fi off and back on,** then try again. This fixes it most often.
+2. Check the Pi's real address: log in at the Pi with a keyboard and run `hostname -I`.
+   (The "My IP address is 127.0.1.1" line on its screen is often printed before Wi-Fi
+   connects.) Then try `ssh user@` followed by that address, e.g. `ssh user@192.168.1.182`.
+3. If another recorder is also on, both may be called `recorder.local`; turn one off or use
+   the IP address.
+4. Turn off any VPN on your computer, and make sure the computer and the Pi are on the same
+   Wi-Fi network (not a guest network).
 
 ### SSH says "REMOTE HOST IDENTIFICATION HAS CHANGED"
 

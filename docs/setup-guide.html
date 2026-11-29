@@ -113,13 +113,13 @@ sudo reboot</pre></div>
   <h3>2. Plug a blank SD card into the master</h3>
   <p>Use a USB card reader. The new card can be <strong>smaller</strong> than the master's (for example, a 64 GB master onto a 32 GB card). The script copies files, not the whole card, so the new card only needs room for the space actually in use. Check it on the master:</p>
   <div class="code"><pre>df -h /</pre></div>
-  <p>The <strong>Used</strong> number has to fit on the new card. A fresh setup is typically 4–6 GB. Recordings on the master count too, so move or delete them first if space is tight. If it doesn't fit, the script stops with an error instead of making a broken card. Each clone gets the full space of its own card for recording.</p>
+  <p>The <strong>Used</strong> number has to fit on the new card. A fresh setup is typically 4–6 GB. Recordings on the master count too, so move or delete them first if space is tight. If it doesn't fit, the script stops before erasing anything. Each clone gets the full space of its own card for recording.</p>
 
   <h3>3. Run the clone script on the master</h3>
   <div class="code"><pre>cd ~/Audio-Capture-Box
 git pull
 ./clone-to-card.sh</pre></div>
-  <p>It asks three things:</p>
+  <p>It pauses the recorder during the copy, and checks the new card before saying it's done. It asks three things:</p>
   <ol>
     <li><strong>Which drive is the card reader</strong> (usually <code>sda</code>).</li>
     <li><strong>Confirm erasing it.</strong></li>

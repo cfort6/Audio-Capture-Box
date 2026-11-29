@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Copy this fully set-up Pi onto a blank SD card in a USB card reader, ready to
-# go into another Pi. The copy is cleaned up so it's a fresh unit:
+# go into another Pi. The card can be smaller than this Pi's card, as long as the
+# space in use fits. The copy is cleaned up so it's a fresh unit:
 #   - no recordings, Trash, or saved settings
 #   - no saved GitHub login (~/.git-credentials) or shell history
 #   - optionally no saved Wi-Fi networks
@@ -14,15 +15,8 @@ set -euo pipefail
 MASTER_USER="${SUDO_USER:-$USER}"
 MNT=/mnt/acb-clone
 
-# ---- 1. make sure rpi-clone is installed
-if ! command -v rpi-clone >/dev/null; then
-  echo "==> Installing rpi-clone"
-  sudo apt-get install -y git rsync
-  tmp=$(mktemp -d)
-  git clone --depth 1 https://github.com/geerlingguy/rpi-clone.git "$tmp/rpi-clone"
-  sudo cp "$tmp/rpi-clone/rpi-clone" "$tmp/rpi-clone/rpi-clone-setup" /usr/local/sbin/
-  rm -rf "$tmp"
-fi
+# ---- 1. tools (all normally already on Raspberry Pi OS)
+sudo apt-get install -y rsync dosfstools e2fsprogs fdisk >/dev/null
 
 # ---- 2. first-boot service (lives on the master too, but only runs where /etc/acb-firstboot exists)
 sudo tee /usr/local/sbin/acb-firstboot.sh >/dev/null <<'EOF'
@@ -73,28 +67,90 @@ read -r -p "Everything on /dev/$DEV will be erased. Continue? [y/N] " ok
 [[ "$ok" =~ ^[Yy]$ ]] || exit 1
 read -r -p "Remove saved Wi-Fi networks from the copy? (say y if it's for someone else) [y/N] " wipe_wifi
 
-# ---- 4. copy
-echo "==> Copying this Pi to /dev/$DEV (a few minutes)"
-sudo rpi-clone -f -U "$DEV"
+# ---- 4. partition and format the card
+part() { if [[ "$DEV" =~ [0-9]$ ]]; then echo "/dev/${DEV}p$1"; else echo "/dev/${DEV}$1"; fi; }
+P1=$(part 1); P2=$(part 2)
+ROOT_SRC=$(findmnt -no SOURCE /)
+BOOT_SRC=$(findmnt -no SOURCE /boot/firmware)
+BOOT_MB=$(( $(lsblk -bno SIZE "$BOOT_SRC") / 1048576 ))
+USED=$(df --output=used -B1 / | tail -1)
+CARD=$(lsblk -bdno SIZE "/dev/$DEV")
+if [ $((USED + BOOT_MB * 1048576 + 500 * 1048576)) -gt "$CARD" ]; then
+  echo "This Pi uses $((USED / 1000000000)) GB, which won't fit on a $((CARD / 1000000000)) GB card."
+  echo "Delete or move recordings on this Pi first, or use a bigger card."
+  exit 1
+fi
+OLD_ID=$(sudo blkid -s PARTUUID -o value "$ROOT_SRC" | sed 's/-[0-9]*$//')
+NEW_ID=$(od -An -N4 -tx4 /dev/urandom | tr -d ' \n')
 
-# ---- 5. clean up the copy
-echo "==> Preparing the copy as a fresh unit"
-P2="/dev/${DEV}2"
-[ -b "$P2" ] || P2="/dev/${DEV}p2"
+cleanup() {
+  sudo umount "$MNT/boot/firmware" 2>/dev/null || true
+  sudo umount "$MNT" 2>/dev/null || true
+  sudo systemctl start audio-capture-box 2>/dev/null || true
+}
+trap cleanup EXIT
+# The recorder auto-mounts USB drives, which would grab the new card mid-copy.
+echo "==> Pausing the recorder during the copy"
+sudo systemctl stop audio-capture-box 2>/dev/null || true
+for m in $(lsblk -nro MOUNTPOINT "/dev/$DEV" | grep -v '^$' || true); do sudo umount "$m" 2>/dev/null || true; done
+
+echo "==> Preparing /dev/$DEV"
+for p in /dev/"$DEV"?*; do sudo umount "$p" 2>/dev/null || true; done
+sudo wipefs -aq "/dev/$DEV"
+printf 'label: dos\nlabel-id: 0x%s\n,%sM,c\n,,83\n' "$NEW_ID" "$BOOT_MB" | sudo sfdisk -q "/dev/$DEV"
+sudo partprobe "/dev/$DEV" 2>/dev/null || true
+sudo udevadm settle 2>/dev/null || true
+sleep 2
+sudo mkfs.vfat -F 32 -n bootfs "$P1" >/dev/null
+sudo mkfs.ext4 -F -q -L rootfs "$P2"
+
 sudo mkdir -p "$MNT"
 sudo mount "$P2" "$MNT"
+sudo mkdir -p "$MNT/boot/firmware"
+sudo mount "$P1" "$MNT/boot/firmware"
+
+# ---- 5. copy
+echo "==> Copying the system (a few minutes)"
+# -x stays on the main partition, so /proc, /sys, /dev, /run and the boot partition
+# are skipped (their empty folders are still created).
+sudo rsync -aHAXx --numeric-ids --info=progress2 \
+  --exclude '/tmp/*' --exclude '/var/tmp/*' --exclude '/var/swap' --exclude '/swapfile' \
+  --exclude '/home/*/recordings/*' --exclude '/home/*/recordings-trash' \
+  --exclude '/home/*/.git-credentials' --exclude '/home/*/.bash_history' --exclude '/root/.bash_history' \
+  / "$MNT/"
+echo "==> Copying the boot files"
+sudo rsync -rt --modify-window=1 /boot/firmware/ "$MNT/boot/firmware/"
+
+echo "==> Pointing the copy at its own card"
+sudo sed -i "s/PARTUUID=$OLD_ID-/PARTUUID=$NEW_ID-/g" "$MNT/boot/firmware/cmdline.txt" "$MNT/etc/fstab"
+
+# ---- 6. clean up the copy
+echo "==> Preparing the copy as a fresh unit"
 H="$MNT/home/$MASTER_USER"
-sudo rm -rf "$H/recordings/"* "$H/recordings-trash" "$H/.config/audio-capture-box" \
-            "$H/.git-credentials" "$H/.bash_history" "$MNT/root/.bash_history"
+sudo rm -rf "$H/.config/audio-capture-box"
 if [[ "$wipe_wifi" =~ ^[Yy]$ ]]; then
   sudo find "$MNT/etc/NetworkManager/system-connections" -type f -exec grep -l '^type=wifi' {} + 2>/dev/null | xargs -r sudo rm -f
 fi
 sudo rm -f "$MNT"/etc/ssh/ssh_host_*
 sudo truncate -s 0 "$MNT/etc/machine-id"
 sudo touch "$MNT/etc/acb-firstboot"
-sudo umount "$MNT"
-sync
 
+# ---- 7. check the result before saying it worked
+ok=1
+for f in boot/firmware/config.txt boot/firmware/cmdline.txt etc/fstab; do
+  [ -s "$MNT/$f" ] || { echo "!! Missing on the copy: /$f"; ok=0; }
+done
+ls "$MNT"/boot/firmware/kernel*.img >/dev/null 2>&1 || { echo "!! No kernel on the copy's boot partition"; ok=0; }
+grep -q "PARTUUID=$NEW_ID-02" "$MNT/boot/firmware/cmdline.txt" || { echo "!! cmdline.txt doesn't point at the new card"; ok=0; }
+grep -q "PARTUUID=$NEW_ID-01" "$MNT/etc/fstab" || { echo "!! fstab doesn't point at the new card"; ok=0; }
+sync
+cleanup
+trap - EXIT
+if [ "$ok" != 1 ]; then
+  echo
+  echo "The copy is NOT ready. Send the messages above to get help."
+  exit 1
+fi
 echo
 echo "Done. Take the card out, put it in another Pi and power it on."
 echo "On its first boot it names itself recorder-XXXX (shown on its Send to computer screen)."

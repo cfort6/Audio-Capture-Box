@@ -110,7 +110,7 @@ git pull
 ./clone-to-card.sh
 ```
 
-It asks three things:
+It pauses the recorder during the copy, and checks the new card before saying it's done. It asks three things:
 
 1. **Which drive is the card reader** (usually `sda`).
 2. **Confirm erasing it.**

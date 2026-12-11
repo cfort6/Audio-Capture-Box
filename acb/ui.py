@@ -560,7 +560,20 @@ class App:
         self.last_disk = time.monotonic()
         self.low_warned = False
 
+    def ask_stop(self):
+        """The Stop button asks first, in case it was pressed by accident. Recording carries on meanwhile."""
+        if not self.engine.recording:
+            return
+        def stop():
+            if self.engine.recording:
+                self.stop_recording()
+        self.ask("Stop recording?", "Are you sure you want to stop recording? "
+                 f"It's been recording for {hms(self.engine.elapsed())}.", "Stop", stop)
+        self.confirm["stop"] = True
+
     def stop_recording(self, reason=None):
+        if self.confirm and self.confirm.get("stop"):
+            self.confirm = None          # stopped some other way while the box was open
         meta = self.engine.stop_recording()
         if meta:
             daw.write_sessions(meta["dir"], meta)
@@ -831,7 +844,7 @@ class App:
             pygame.draw.circle(self.surf, col, (r.x + 30, r.centery), 8)
             self.text("REC", (r.x + 44, r.centery), 16, col, True, anchor="midleft")
         self.hit(r, self.start_recording, enabled=can_rec and not rec)
-        s = self.button((118, 414, 56, 56), "", self.stop_recording, enabled=rec, radius=12)
+        s = self.button((118, 414, 56, 56), "", self.ask_stop, enabled=rec, radius=12)
         self.icon_stop(s.centerx, s.centery, 16, C["text"])
         el = self.engine.elapsed()
         self.text(hms(el), (188, 416), 30, C["cliptext"] if rec else C["text"], True, True)

@@ -6,8 +6,10 @@ touches the disk. Each track (mono, or a linked stereo pair) gets its own WAV.
 Safety while recording:
   - a failed write (drive full, USB drive pulled, card error) is caught and
     reported, so the recorder can stop cleanly and keep what was written;
-  - if the drive can't keep up, audio waits in memory up to MAX_BACKLOG seconds,
-    then recording stops instead of using up the Pi's memory;
+  - if the drive can't keep up, audio waits in memory, up to a budget sized from
+    the Pi's free memory (not a fixed time, since 32 channels at 96 kHz fill memory
+    far faster than 4 at 48 kHz); past that, recording stops instead of running the
+    Pi out of memory. Only the channels that are ON are kept;
   - on FAT32 drives (4 GB file limit) each track continues in a new file
     (name_part2.wav, ...) before it reaches the limit, all tracks at the same moment;
   - files are flushed every 2 s, so a power cut loses at most a couple of seconds.
@@ -34,7 +36,9 @@ WAV_LIMIT = 4_000_000_000          # plain WAV files can't go past ~4 GB
 FAT32_SPLIT = 3_900_000_000        # start a new file before FAT32's 4 GB limit
 PLAN_HOURS = 6                      # use RF64 if a file could pass 4 GB in this time
 BLOCK = 1024
-MAX_BACKLOG = 20                    # seconds of audio allowed to wait for a slow drive
+BACKLOG_SHARE = 0.25                # share of free memory audio may use while waiting for the drive
+BACKLOG_MIN = 32 * 1024 * 1024
+BACKLOG_MAX = 512 * 1024 * 1024
 OVERVIEW_DIR = "overview"
 PART_RE = re.compile(r"^(.*?)(?:_part(\d+))?\.wav$", re.I)
 
@@ -44,6 +48,18 @@ def peak_byte(peak):
     if peak <= 1e-6:
         return 0
     return int(max(0.0, min(1.0, (20 * math.log10(peak) + 60) / 60.0)) * 255)
+
+
+def free_memory():
+    """Bytes of memory available right now (MemAvailable), or 1 GB if unknown."""
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError):
+        pass
+    return 1024 * 1024 * 1024
 
 
 def describe_error(e):
@@ -103,6 +119,9 @@ class _StreamState:
         self.stream = None
         self.peaks = np.zeros(iface.ins, dtype=np.float32)
         self.rec_q = None
+        self.rec_chans = None      # input channels that are recorded (others aren't queued)
+        self.q_in = 0              # bytes queued (only the audio callback adds to this)
+        self.q_out = 0             # bytes written (only the writer adds to this)
         self.writer = None
         self.tracks = []
         self.frames = 0
@@ -122,7 +141,7 @@ class Engine:
         self.take_dir = None
         self.take_meta = None
         self.split_frames = 0
-        self.max_blocks = 0
+        self.backlog_limit = BACKLOG_MIN
 
     # ---------- streams ----------
     def check_rate(self, ifaces, rate):
@@ -172,11 +191,13 @@ class Engine:
                 st.xruns += 1
             np.maximum(st.peaks, np.abs(indata).max(axis=0), out=st.peaks)
             q = st.rec_q
-            if q is not None:
-                if q.qsize() > self.max_blocks:
-                    st.error = st.error or "The drive couldn't keep up."
+            if q is not None and not st.error:
+                if self.backlog() > self.backlog_limit:
+                    st.error = "The drive couldn't keep up."
                 else:
-                    q.put(indata.copy())
+                    data = indata[:, st.rec_chans]          # fancy indexing makes a copy
+                    st.q_in += data.nbytes
+                    q.put(data)
         return cb
 
     def read_peaks(self):
@@ -203,6 +224,10 @@ class Engine:
     def xruns(self):
         return sum(st.xruns for st in self.states.values())
 
+    def backlog(self):
+        """Bytes of audio waiting in memory for the drive, all interfaces together."""
+        return sum(st.q_in - st.q_out for st in self.states.values())
+
     def problem(self):
         """While recording: the first write or speed problem, or ''."""
         if not self.recording:
@@ -220,7 +245,7 @@ class Engine:
         max_nch = max((len(t["chans"]) for t in tracks), default=1)
         # same split point for every track, so parts line up across tracks
         self.split_frames = int(FAT32_SPLIT // (bps * max_nch)) if fat32 else 0
-        self.max_blocks = int(MAX_BACKLOG * self.rate / BLOCK)
+        self.backlog_limit = int(min(BACKLOG_MAX, max(BACKLOG_MIN, free_memory() * BACKLOG_SHARE)))
         by_iface = {}
         for t in tracks:
             by_iface.setdefault(t["short"], []).append(t)
@@ -230,12 +255,15 @@ class Engine:
                 if st is None or st.stream is None:
                     continue
                 st.tracks, st.frames, st.part_frames, st.ov_frames, st.error = [], 0, 0, 0, ""
+                st.q_in = st.q_out = 0
+                st.rec_chans = sorted({c for t in tlist for c in t["chans"]})
+                where = {c: i for i, c in enumerate(st.rec_chans)}   # input channel -> column in the queued audio
                 for t in tlist:
                     nch = len(t["chans"])
                     projected = self.rate * bps * nch * 3600 * PLAN_HOURS
                     fmt = "RF64" if projected > WAV_LIMIT and not fat32 else "WAV"
                     base = t["file"][:-4]
-                    st.tracks.append(_Track(list(t["chans"]), base, take_dir, self.rate, subtype, fmt, nch))
+                    st.tracks.append(_Track([where[c] for c in t["chans"]], base, take_dir, self.rate, subtype, fmt, nch))
                 q = queue.Queue()
                 st.writer = threading.Thread(target=self._writer, args=(st, q), daemon=True)
                 st.writer.start()
@@ -258,6 +286,7 @@ class Engine:
             if block is None:
                 break
             if st.error:
+                st.q_out += block.nbytes
                 continue          # stopped writing: drain until the recorder stops
             try:
                 n, pos = len(block), 0
@@ -283,6 +312,7 @@ class Engine:
                     for tr in st.tracks:
                         tr.ov.write(bytes([peak_byte(tr.ov_peak)]))
                         tr.ov_peak = 0.0
+                st.q_out += block.nbytes
                 now = time.monotonic()
                 if now - last_flush > 2.0:      # limit what a power cut can lose
                     for tr in st.tracks:

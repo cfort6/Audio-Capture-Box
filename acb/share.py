@@ -65,18 +65,20 @@ def format_line(meta):
 
 def describe_file(name, meta):
     """Plain-English label for a track file, e.g. 'UMC404HD · input 3 (mono)'."""
+    base = re.sub(r"_part\d+(?=\.wav$)", "", name, flags=re.I)
     for t in meta.get("track_list", []):
-        if t.get("file") == name:
+        if t.get("file") == base and base == name:
             ins = t.get("inputs", [])
             if len(ins) == 2:
                 return f"{t.get('interface')} · inputs {ins[0]}–{ins[1]} (stereo)"
             if ins:
                 return f"{t.get('interface')} · input {ins[0]} (mono)"
-    m = re.match(r"(.+?)_(\d+)(?:-(\d+))?\.wav$", name, re.I)
+    m = re.match(r"(.+?)_(\d+)(?:-(\d+))?(?:_part(\d+))?\.wav$", name, re.I)
     if m:
+        part = f", part {int(m.group(4))}" if m.group(4) else ""
         if m.group(3):
-            return f"{m.group(1)} · inputs {int(m.group(2))}–{int(m.group(3))} (stereo)"
-        return f"{m.group(1)} · input {int(m.group(2))} (mono)"
+            return f"{m.group(1)} · inputs {int(m.group(2))}–{int(m.group(3))} (stereo{part})"
+        return f"{m.group(1)} · input {int(m.group(2))} (mono{part})"
     return ""
 
 

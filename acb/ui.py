@@ -5,6 +5,7 @@ import getpass
 import math
 import os
 import queue
+import re
 import socket
 import threading
 import time
@@ -12,7 +13,7 @@ import time
 import pygame
 
 from . import __version__, devices, fbdisplay, storage
-from .engine import BYTES_PER_SAMPLE, Engine, Player
+from .engine import BYTES_PER_SAMPLE, Engine, Player, build_overview, group_tracks, load_overview, track_durations
 from .settings import Settings
 from .share import PORT, Share
 
@@ -162,6 +163,14 @@ class App:
 
         self.takes = []
         self.playing_dir = None
+        self.trash_items = []
+        self.confirm = None          # {"title", "text", "ok", "fn"} while an "Are you sure?" box is open
+        self.drag_regions = []       # (rect, on_move(pos), on_end(pos)) for scrubbing
+        self.cur_take = None         # take shown on the take screen
+        self.ov = None               # its overview, durations and check result
+        self.take_pos = 0.0          # where playback starts on the take screen
+        self.scrub_x = None          # finger position while scrubbing
+        self.low_warned = False
 
         self.wifi_ssid, self.wifi_ip = None, ""
         self.last_wifi = 0
@@ -527,7 +536,8 @@ class App:
                             "inputs": [c + 1 for c in t["chans"]]} for t in tracks],
         }
         try:
-            self.engine.start_recording(take_dir, tracks, self.S["bits"], meta)
+            fat32 = storage.fs_type(take_dir) in ("vfat", "msdos", "fat", "fat32")
+            self.engine.start_recording(take_dir, tracks, self.S["bits"], meta, fat32=fat32)
         except Exception as e:
             self.toast(f"Couldn't start recording: {e}"[:90], 6)
             return
@@ -535,6 +545,7 @@ class App:
         self.rec_bps = self.bytes_per_sec()
         self.rec_dest = d
         self.last_disk = time.monotonic()
+        self.low_warned = False
 
     def stop_recording(self, reason=None):
         meta = self.engine.stop_recording()
@@ -616,11 +627,21 @@ class App:
                     if h is None:
                         h = self.hist[cid] = collections.deque([0.0] * HIST_LEN, maxlen=HIST_LEN)
                     h.append(lvl)
+        if self.engine.recording:
+            problem = self.engine.problem()
+            if problem:
+                self.stop_recording(reason=f"{problem} Recording stopped. Everything up to now is saved.")
         if now - self.last_disk >= DISK_EVERY:
             self.last_disk = now
             self.refresh_disk()
-            if self.engine.recording and self.time_left() <= 0:
-                self.stop_recording(reason="Drive is full. Recording stopped and saved.")
+            if self.engine.recording:
+                left = self.time_left()
+                if left <= 0:
+                    self.stop_recording(reason="The drive is almost full, so recording stopped safely. Everything is saved.")
+                elif left < 600 and not self.low_warned:
+                    self.low_warned = True
+                    self.toast(f"Less than 10 minutes of space left on the {self.dest_name()}. "
+                               "Recording will stop safely before it fills up.", 8)
         if now - self.last_wifi >= 10:
             self.last_wifi = now
             self.refresh_wifi()
@@ -634,7 +655,7 @@ class App:
             self.share.stop()
         self.screen = screen
         if screen == "takes":
-            self.takes = storage.list_takes(self.rec_dir())
+            self.reload_takes()
             self.scroll["takes"] = 0
         elif screen == "wifi":
             self.scan_wifi()
@@ -649,9 +670,19 @@ class App:
             self.running = False
         elif ev.type == pygame.KEYDOWN and ev.key == pygame.K_ESCAPE:
             self.running = False
+        elif ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1 and not self.confirm and any(
+                r.collidepoint(ev.pos) for r, _, _ in self.drag_regions):
+            rect, move, end = next(d for d in reversed(self.drag_regions) if d[0].collidepoint(ev.pos))
+            self.press = {"pos": ev.pos, "drag": (rect, move, end), "region": None, "start": 0}
+            move(ev.pos)
+        elif ev.type == pygame.MOUSEMOTION and self.press and self.press.get("drag"):
+            self.press["drag"][1](ev.pos)
+        elif ev.type == pygame.MOUSEBUTTONUP and ev.button == 1 and self.press and self.press.get("drag"):
+            self.press["drag"][2](ev.pos)
+            self.press = None
         elif ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
             region = None
-            for name, rect, axis, mx in self.scroll_regions:
+            for name, rect, axis, mx in ([] if self.confirm else self.scroll_regions):
                 if rect.collidepoint(ev.pos):
                     region = (name, axis, mx)
             self.press = {"pos": ev.pos, "region": region, "start": self.scroll.get(region[0], 0) if region else 0}
@@ -681,13 +712,16 @@ class App:
     def draw(self, now):
         self.hits = []
         self.scroll_regions = []
+        self.drag_regions = []
         self.surf.fill(C["bg"])
         getattr(self, "draw_" + self.screen)(now)
+        if self.confirm:
+            self.draw_confirm()
         if self.toast_msg and now < self.toast_until:
             lines = self.wrap(self.toast_msg, 14, 560)
             h = 16 + 20 * len(lines)
             r = pygame.Rect(0, 0, 600, h)
-            r.midbottom = (W // 2, H - 88 if self.screen == "main" else H - 12)
+            r.midbottom = (W // 2, H - 88 if self.screen in ("main", "take") else H - 12)
             self.rrect(r, (40, 45, 54), 10, (70, 78, 90))
             for i, ln in enumerate(lines):
                 self.text(ln, (r.centerx, r.top + 8 + i * 20), 14, C["text"], anchor="midtop")
@@ -714,7 +748,8 @@ class App:
         right = W - 60
         vw = self.tw(val, 18, True, True)
         lw = self.tw("Time remaining:", 13)
-        self.text(val, (right, 7), 18, bold=True, mono=True, anchor="topright")
+        low = rec and self.time_left() < 600
+        self.text(val, (right, 7), 18, C["cliptext"] if low else C["text"], bold=True, mono=True, anchor="topright")
         self.text("Time remaining:", (right - vw - 6, 11), 13, C["soft"], anchor="topright")
         sub = f"on {self.dest_name()} · {rate_label(self.S['rate'])} / {bit_label(self.S['bits'])} · {self.armed_channels()} ch"
         sw = self.tw(sub, 12)
@@ -1017,7 +1052,7 @@ class App:
                 opts.append((f.short, f"{f.name} out 1–2"))
         return opts
 
-    def play_take(self, t):
+    def play_take(self, t, start=0.0):
         if self.playing_dir == t["dir"]:
             self.player.stop()
             self.playing_dir = None
@@ -1032,16 +1067,87 @@ class App:
         else:
             f = next(f for f in self.ifaces if f.short == sel)
             idx, ch = f.out_index, f.outs
-        err = self.player.play(t, idx, ch)
+        err = self.player.play(t, idx, ch, start=start)
         if err:
             self.toast(err[:120], 6)
             self.playing_dir = None
         else:
             self.playing_dir = t["dir"]
 
+    # ---------- takes: list, delete, trash
+    def reload_takes(self):
+        rd = self.rec_dir()
+        self.takes = storage.list_takes(rd)
+        self.trash_items = storage.list_trash(rd)
+
+    def ask(self, title, text, ok, fn):
+        self.confirm = {"title": title, "text": text, "ok": ok, "fn": fn}
+
+    def delete_take(self, t, then=None):
+        def do():
+            if self.playing_dir == t["dir"]:
+                self.player.stop()
+                self.playing_dir = None
+            name = t.get("name", "Take")
+            if storage.move_to_trash(os.path.dirname(t["dir"]), os.path.basename(t["dir"])):
+                self.toast(f"{name} moved to the Trash. It's cleared automatically when space is needed.", 5)
+            else:
+                self.toast(f"Couldn't delete {name}.")
+            self.reload_takes()
+            self.refresh_disk()
+            if then:
+                then()
+        n = len(group_tracks(t.get("files", [])))
+        self.ask(f"Delete {t.get('name', 'this take')}?",
+                 f"Its {n} track{'s' if n != 1 else ''} will be moved to the Trash.", "Delete", do)
+
+    def empty_trash(self):
+        def do():
+            storage.empty_trash(self.rec_dir())
+            self.reload_takes()
+            self.refresh_disk()
+            self.toast("Trash emptied.")
+        gb = sum(s for _, _, s in self.trash_items) / 1e9
+        self.ask("Empty the Trash?",
+                 f"{len(self.trash_items)} deleted take{'s' if len(self.trash_items) != 1 else ''} ({gb:.1f} GB) "
+                 "will be deleted for good. This can't be undone.", "Empty Trash", do)
+
+    def draw_confirm(self):
+        self.hits = []                       # only the box's buttons respond
+        shade = pygame.Surface((W, H), pygame.SRCALPHA)
+        shade.fill((5, 6, 8, 190))
+        self.surf.blit(shade, (0, 0))
+        c = self.confirm
+        lines = self.wrap(c["text"], 14, 420)
+        box = pygame.Rect(0, 0, 480, 132 + 20 * len(lines))
+        box.center = (W // 2, H // 2)
+        self.rrect(box, C["sheet"], 14, C["btnb"])
+        self.text(c["title"], (box.x + 24, box.y + 22), 18, bold=True, maxw=box.w - 48)
+        for i, ln in enumerate(lines):
+            self.text(ln, (box.x + 24, box.y + 56 + i * 20), 14, C["soft"])
+        bw = 150
+        def ok():
+            fn = c["fn"]
+            self.confirm = None
+            fn()
+        self.button((box.right - 24 - bw, box.bottom - 68, bw, 48), c["ok"], ok,
+                    fill=C["recsolid"], border=C["recsolid"], color=(255, 255, 255), size=15)
+        self.button((box.right - 24 - bw * 2 - 12, box.bottom - 68, bw, 48), "Cancel",
+                    lambda: setattr(self, "confirm", None), size=15)
+
+    def icon_trash(self, cx, cy, color):
+        pygame.draw.line(self.surf, color, (cx - 8, cy - 6), (cx + 8, cy - 6), 2)
+        pygame.draw.line(self.surf, color, (cx - 3, cy - 9), (cx + 3, cy - 9), 2)
+        pygame.draw.lines(self.surf, color, False, [(cx - 6, cy - 5), (cx - 5, cy + 8), (cx + 5, cy + 8), (cx + 6, cy - 5)], 2)
+
+    def close_takes(self):
+        self.player.stop()
+        self.playing_dir = None
+        self.go("main")
+
     def draw_takes(self, now):
         pygame.draw.rect(self.surf, C["sheet"], (0, 0, W, H))
-        self.header("Takes", close=lambda: (self.player.stop(), setattr(self, "playing_dir", None), self.go("main")))
+        self.header("Takes", close=self.close_takes)
         sw = 28 + 20 + 8 + self.tw("Send to computer", 14, True)
         sr = pygame.Rect(W - 56 - 8 - sw, 6, sw, 44)
         self.rrect(sr, C["btn"], 10, C["btnb"])
@@ -1056,10 +1162,14 @@ class App:
             w = self.tw(lab, 14, True) + 32
             self.opt_button((x, 78, w, 44), lab, key == sel, lambda k=key: self.S.__setitem__("out", k))
             x += w + 8
-        self.label(f"Recordings on {self.dest_name()} · one WAV per track", (12, 134))
-        area = pygame.Rect(12, 152, W - 24, H - 164)
+        self.label(f"Recordings on {self.dest_name()} · tap a take to see and scrub it", (12, 134))
+        if self.trash_items:
+            gb = sum(s for _, _, s in self.trash_items) / 1e9
+            eb = self.button((W - 12 - 120, 126, 120, 30), "Empty Trash", self.empty_trash, size=12, radius=8)
+            self.text(f"Trash: {len(self.trash_items)} · {gb:.1f} GB", (eb.x - 10, eb.centery), 12, C["muted"], anchor="midright")
+        area = pygame.Rect(12, 162, W - 24, H - 174)
         if not self.takes:
-            self.text("No takes yet. Press REC to make one.", (W // 2, 200), 14, C["muted"], anchor="center")
+            self.text("No takes yet. Press REC to make one.", (W // 2, 220), 14, C["muted"], anchor="center")
             return
         rowh = 72
         total = len(self.takes) * (rowh + 8)
@@ -1072,27 +1182,233 @@ class App:
             if y + rowh >= area.y and y <= area.bottom:
                 r = pygame.Rect(area.x, y, area.w, rowh)
                 self.rrect(r, C["card"], 12)
+                self.hit(r.clip(area), lambda tt=t: self.open_take(tt))
                 playing = self.playing_dir == t["dir"]
                 dur = float(t.get("duration", 0))
                 self.text(t.get("name", "Take"), (r.x + 14, r.y + 10), 15, bold=True)
                 pos = f"{hms(self.player.position())} / {hms(dur)}" if playing else hms(dur)
                 self.text(pos, (r.x + 24 + self.tw(t.get("name", "Take"), 15, True), r.y + 12), 13, C["soft"], mono=True)
+                ntr = len(group_tracks(t.get("files", [])))
                 meta = (f"{t.get('channels', '?')} ch · {rate_label(int(t.get('rate', 48000)))} / {bit_label(int(t.get('bits', 24)))}"
-                        f" · {len(t.get('files', []))} files · {str(t.get('created', ''))[:16]}")
-                self.text(meta, (r.x + 14, r.y + 34), 12, C["muted"], maxw=r.w - 100)
-                bar = pygame.Rect(r.x + 14, r.y + 56, r.w - 100, 4)
+                        f" · {ntr} tracks · {str(t.get('created', ''))[:16]}")
+                self.text(meta, (r.x + 14, r.y + 34), 12, C["muted"], maxw=r.w - 170)
+                bar = pygame.Rect(r.x + 14, r.y + 56, r.w - 170, 4)
                 self.rrect(bar, C["btnb"], 2)
                 if playing and dur > 0:
                     self.rrect((bar.x, bar.y, int(bar.w * min(1, self.player.position() / dur)), 4), C["blue"], 2)
+                db = pygame.Rect(r.right - 120, r.centery - 24, 48, 48)
+                self.rrect(db, C["btn"], 24, C["btnb"])
+                self.icon_trash(db.centerx, db.centery, C["rectext"])
+                self.hit(db.clip(area), lambda tt=t: self.delete_take(tt))
                 c = (r.right - 38, r.centery)
                 pygame.draw.circle(self.surf, C["blue"], c, 24)
                 if playing:
                     self.icon_stop(c[0], c[1], 14, C["bg"])
                 else:
                     self.icon_play(c[0] + 2, c[1], 18, C["bg"])
-                self.hit(pygame.Rect(c[0] - 26, c[1] - 26, 52, 52), lambda tt=t: self.play_take(tt))
+                self.hit(pygame.Rect(c[0] - 26, c[1] - 26, 52, 52).clip(area), lambda tt=t: self.play_take(tt))
             y += rowh + 8
         self.surf.set_clip(None)
+
+    # ---------- take screen: overview of every track, scrubbing, full-length check
+    def open_take(self, t):
+        if self.playing_dir and self.playing_dir != t["dir"]:
+            self.player.stop()
+            self.playing_dir = None
+        self.cur_take = t
+        self.take_pos = self.player.position() if self.playing_dir == t["dir"] else 0.0
+        groups = group_tracks(t.get("files", []))
+        ov = {"dir": t["dir"], "groups": groups, "state": "Loading…", "lanes": None, "surface": None,
+              "durations": None, "check": "", "check_ok": True, "progress": 0.0}
+        self.ov = ov
+        self.screen = "take"
+
+        def work():
+            durs = track_durations(t["dir"], groups)
+            have = load_overview(t["dir"], [b for b, _ in groups])
+            missing = [g for g in groups if g[0] not in have]
+            if missing:
+                ov["state"] = "Building overview…"
+                build_overview(t["dir"], missing, progress=lambda f: ov.__setitem__("progress", f))
+                have = load_overview(t["dir"], [b for b, _ in groups])
+            return durs, have
+
+        def done(res):
+            if isinstance(res, Exception):
+                ov["state"] = "Couldn't read this take."
+                return
+            durs, have = res
+            ov["durations"] = durs
+            ov["lanes"] = [(b, have.get(b)) for b, _ in groups]
+            longest = max(durs.values()) if durs else 0.0
+            short = [(b, longest - d) for b, d in durs.items() if longest - d > 1.0]
+            if not durs:
+                ov["check"], ov["check_ok"] = "No audio files found.", False
+            elif short:
+                b, gap = max(short, key=lambda x: x[1])
+                more = f" (and {len(short) - 1} more)" if len(short) > 1 else ""
+                ov["check"] = f"{self.lane_name(b)} is {hms(gap)} shorter than the longest track{more}."
+                ov["check_ok"] = False
+            else:
+                ov["check"] = f"All {len(durs)} tracks recorded the full {hms(longest)}."
+            ov["state"] = ""
+        self.bg(work, done)
+
+    @staticmethod
+    def lane_name(base):
+        m = re.match(r"(.+?)_(\d+)(?:-(\d+))?$", base)
+        if not m:
+            return base
+        return f"{m.group(1)} {int(m.group(2))}" + (f"–{int(m.group(3))}" if m.group(3) else "")
+
+    def take_duration(self):
+        ov = self.ov
+        if ov and ov["durations"]:
+            return max(ov["durations"].values())
+        return float(self.cur_take.get("duration", 0)) if self.cur_take else 0.0
+
+    def take_now(self):
+        if self.cur_take and self.playing_dir == self.cur_take["dir"]:
+            return self.player.position()
+        return self.take_pos
+
+    def take_seek(self, secs):
+        secs = clamp(secs, 0.0, self.take_duration())
+        self.take_pos = secs
+        if self.cur_take and self.playing_dir == self.cur_take["dir"]:
+            self.player.seek(secs)
+
+    def take_toggle(self):
+        t = self.cur_take
+        if self.playing_dir == t["dir"]:
+            self.take_pos = self.player.position()
+            self.player.stop()
+            self.playing_dir = None
+            return
+        start = self.take_pos if self.take_pos < self.take_duration() - 0.5 else 0.0
+        self.play_take(t, start=start)
+
+    def render_overview(self, rect):
+        """Draw every lane into a cached picture (redrawn only if the size changes)."""
+        ov = self.ov
+        n = len(ov["lanes"])
+        lane_h = max(3, min(28, (rect.h - 2 * (n - 1)) // max(1, n)))
+        gap = 2 if lane_h >= 6 else 1
+        surf = pygame.Surface(rect.size)
+        surf.fill(C["well"])
+        dur = max(1.0, self.take_duration())
+        cols = rect.w
+        for i, (base, arr) in enumerate(ov["lanes"]):
+            y0 = i * (lane_h + gap)
+            if y0 + lane_h > rect.h:
+                break
+            pygame.draw.rect(surf, (20, 23, 28), (0, y0, cols, lane_h))
+            if arr is None or not len(arr):
+                continue
+            secs = len(arr)
+            mid = y0 + lane_h / 2
+            for x in range(cols):
+                a = int(x * dur / cols)
+                b = max(a + 1, int((x + 1) * dur / cols))
+                if a >= secs:
+                    break
+                v = int(arr[a:min(b, secs)].max()) / 255.0
+                if v <= 0.02:
+                    continue
+                col = C["green"] if v < GREEN_TOP else (C["yellow"] if v < YELLOW_TOP else C["red"])
+                h = max(1, v * (lane_h - 2) / 2)
+                pygame.draw.line(surf, col, (x, mid - h), (x, mid + h))
+        ov["surface"] = (rect.size, surf, lane_h, gap)
+
+    def draw_take(self, now):
+        t, ov = self.cur_take, self.ov
+        pygame.draw.rect(self.surf, C["sheet"], (0, 0, W, H))
+        self.header(t.get("name", "Take"), back=lambda: self.go("takes"))
+        dw = 24 + 20 + 8 + self.tw("Delete", 14, True)
+        dr = pygame.Rect(W - 12 - dw, 6, dw, 44)
+        self.rrect(dr, C["recbg"], 10, C["recb"])
+        self.icon_trash(dr.x + 22, dr.centery, C["rectext"])
+        self.text("Delete", (dr.x + 38, dr.centery), 14, C["rectext"], True, anchor="midleft")
+        self.hit(dr, lambda: self.delete_take(t, then=lambda: self.go("takes")))
+        dur = self.take_duration()
+        info = (f"{str(t.get('created', ''))[:16]} · {rate_label(int(t.get('rate', 48000)))} / "
+                f"{bit_label(int(t.get('bits', 24)))} · {len(ov['groups'])} tracks · {hms(dur)}")
+        self.text(info, (12, 58), 13, C["soft"], maxw=W - 24)
+        if ov["check"]:
+            col = C["green"] if ov["check_ok"] else C["yellow"]
+            pygame.draw.circle(self.surf, col, (19, 87), 5)
+            self.text(ov["check"], (30, 87), 13, col, True, anchor="midleft", maxw=W - 44)
+
+        lanes_rect = pygame.Rect(88, 102, W - 100, 268)
+        axis_y = lanes_rect.bottom + 6
+        if ov["state"] or ov["lanes"] is None:
+            self.rrect(lanes_rect, C["well"], 6)
+            msg = ov["state"] or "Loading…"
+            if ov["state"].startswith("Building"):
+                msg += f" {int(ov['progress'] * 100)}%"
+            self.text(msg, lanes_rect.center, 14, C["muted"], anchor="center")
+        else:
+            if not ov["surface"] or ov["surface"][0] != lanes_rect.size:
+                self.render_overview(lanes_rect)
+            _, surf, lane_h, gap = ov["surface"]
+            self.surf.blit(surf, lanes_rect.topleft)
+            if lane_h >= 9:
+                for i, (base, _) in enumerate(ov["lanes"]):
+                    cy = lanes_rect.y + i * (lane_h + gap) + lane_h // 2
+                    if cy > lanes_rect.bottom:
+                        break
+                    self.text(self.lane_name(base), (lanes_rect.x - 8, cy), 10 if lane_h < 12 else (11 if lane_h < 16 else 12), C["soft"],
+                              anchor="midright", maxw=74)
+            else:
+                self.text(f"{len(ov['lanes'])} tracks", (lanes_rect.x - 8, lanes_rect.y + 8), 11, C["muted"], anchor="midright")
+            # time axis
+            for k in range(5):
+                x = lanes_rect.x + int(lanes_rect.w * k / 4)
+                pygame.draw.line(self.surf, C["btnb"], (x, axis_y - 3), (x, axis_y + 2))
+                anchor = "midtop" if 0 < k < 4 else ("topleft" if k == 0 else "topright")
+                self.text(hms(dur * k / 4), (x, axis_y + 4), 11, C["muted"], mono=True, anchor=anchor)
+            # playhead
+            pos = self.take_now() if self.scrub_x is None else (self.scrub_x - lanes_rect.x) / lanes_rect.w * dur
+            px = lanes_rect.x + int(clamp(pos / max(dur, 1e-6), 0, 1) * lanes_rect.w)
+            pygame.draw.line(self.surf, C["blue"], (px, lanes_rect.y - 4), (px, lanes_rect.bottom + 2), 2)
+            pygame.draw.polygon(self.surf, C["blue"], [(px - 6, lanes_rect.y - 8), (px + 6, lanes_rect.y - 8), (px, lanes_rect.y - 1)])
+            # scrubbing: drag anywhere over the lanes or the time axis
+            scrub = lanes_rect.inflate(0, 30).move(0, 8)
+
+            def move(p, r=lanes_rect):
+                self.scrub_x = clamp(p[0], r.x, r.right)
+
+            def end(p, r=lanes_rect, d=dur):
+                x = clamp(p[0], r.x, r.right)
+                self.scrub_x = None
+                self.take_seek((x - r.x) / r.w * d)
+            self.drag_regions.append((scrub, move, end))
+
+        # transport
+        pygame.draw.rect(self.surf, C["dark"], (0, 404, W, 76))
+        pygame.draw.line(self.surf, C["line"], (0, 404), (W, 404))
+        playing = self.playing_dir == t["dir"]
+        ready = not ov["state"]
+        x = 12
+        for lab, delta in (("−1 min", -60), ("−10 s", -10)):
+            self.button((x, 414, 76, 56), lab, lambda d=delta: self.take_seek(self.take_now() + d), enabled=ready, size=14)
+            x += 84
+        pr = pygame.Rect(x, 414, 72, 56)
+        self.rrect(pr, C["blue"], 12)
+        if playing:
+            self.icon_stop(pr.centerx, pr.centery, 18, C["bg"])
+        else:
+            self.icon_play(pr.centerx + 2, pr.centery, 22, C["bg"])
+        self.hit(pr, self.take_toggle, enabled=ready)
+        x += 80
+        for lab, delta in (("+10 s", 10), ("+1 min", 60)):
+            self.button((x, 414, 76, 56), lab, lambda d=delta: self.take_seek(self.take_now() + d), enabled=ready, size=14)
+            x += 84
+        shown = self.take_now() if self.scrub_x is None else (self.scrub_x - lanes_rect.x) / lanes_rect.w * dur
+        self.text(f"{hms(shown)} / {hms(dur)}", (W - 12, 424), 20, C["text"], True, True, anchor="topright")
+        opts = dict(self.out_options())
+        out = opts.get(self.S["out"]) or (next(iter(opts.values())) if opts else "no output")
+        self.text(f"Plays through: {out}", (W - 12, 454), 12, C["muted"], anchor="topright", maxw=300)
 
     # ---------- share
     def draw_share(self, now):

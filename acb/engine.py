@@ -2,11 +2,26 @@
 
 Recording runs in a writer thread per interface so the audio callback never
 touches the disk. Each track (mono, or a linked stereo pair) gets its own WAV.
+
+Safety while recording:
+  - a failed write (drive full, USB drive pulled, card error) is caught and
+    reported, so the recorder can stop cleanly and keep what was written;
+  - if the drive can't keep up, audio waits in memory up to MAX_BACKLOG seconds,
+    then recording stops instead of using up the Pi's memory;
+  - on FAT32 drives (4 GB file limit) each track continues in a new file
+    (name_part2.wav, ...) before it reaches the limit, all tracks at the same moment;
+  - files are flushed every 2 s, so a power cut loses at most a couple of seconds.
+
+While recording it also saves an overview of every track (one loudness value per
+second, in overview/<track>.peaks) so long takes can be scrubbed instantly.
 """
 
+import errno
 import json
+import math
 import os
 import queue
+import re
 import threading
 import time
 
@@ -16,8 +31,70 @@ import soundfile
 SUBTYPES = {16: "PCM_16", 24: "PCM_24", 32: "FLOAT"}
 BYTES_PER_SAMPLE = {16: 2, 24: 3, 32: 4}
 WAV_LIMIT = 4_000_000_000          # plain WAV files can't go past ~4 GB
+FAT32_SPLIT = 3_900_000_000        # start a new file before FAT32's 4 GB limit
 PLAN_HOURS = 6                      # use RF64 if a file could pass 4 GB in this time
 BLOCK = 1024
+MAX_BACKLOG = 20                    # seconds of audio allowed to wait for a slow drive
+OVERVIEW_DIR = "overview"
+PART_RE = re.compile(r"^(.*?)(?:_part(\d+))?\.wav$", re.I)
+
+
+def peak_byte(peak):
+    """0..1 peak -> 0..255 on a 60 dB scale (same scale as the meters)."""
+    if peak <= 1e-6:
+        return 0
+    return int(max(0.0, min(1.0, (20 * math.log10(peak) + 60) / 60.0)) * 255)
+
+
+def describe_error(e):
+    code = getattr(e, "errno", None)
+    text = str(e)
+    if code == errno.ENOSPC or "No space" in text:
+        return "The drive is full."
+    if code in (errno.EIO, errno.ENODEV, errno.ENOENT, errno.EROFS) or "Input/output" in text:
+        return "Lost contact with the drive."
+    return f"Couldn't write to the drive ({text[:60]})."
+
+
+def group_tracks(names):
+    """['A_01.wav', 'A_01_part2.wav', 'A_02.wav'] -> [('A_01', ['A_01.wav', 'A_01_part2.wav']), ('A_02', [...])]"""
+    groups = {}
+    for n in names:
+        m = PART_RE.match(n)
+        if not m:
+            continue
+        groups.setdefault(m.group(1), []).append((int(m.group(2) or 1), n))
+    return [(base, [n for _, n in sorted(parts)]) for base, parts in sorted(groups.items())]
+
+
+class _Track:
+    def __init__(self, chans, base, take_dir, rate, subtype, fmt, nch):
+        self.chans = chans
+        self.base = base
+        self.take_dir = take_dir
+        self.rate, self.subtype, self.fmt, self.nch = rate, subtype, fmt, nch
+        self.part = 1
+        self.file = self._open()
+        os.makedirs(os.path.join(take_dir, OVERVIEW_DIR), exist_ok=True)
+        self.ov = open(os.path.join(take_dir, OVERVIEW_DIR, base + ".peaks"), "ab")
+        self.ov_peak = 0.0
+
+    def _open(self):
+        name = self.base + (f"_part{self.part}" if self.part > 1 else "") + ".wav"
+        return soundfile.SoundFile(os.path.join(self.take_dir, name), mode="w", samplerate=self.rate,
+                                   channels=self.nch, subtype=self.subtype, format=self.fmt)
+
+    def next_part(self):
+        self.file.close()
+        self.part += 1
+        self.file = self._open()
+
+    def close(self):
+        for f in (self.file, self.ov):
+            try:
+                f.close()
+            except Exception:
+                pass
 
 
 class _StreamState:
@@ -27,8 +104,10 @@ class _StreamState:
         self.peaks = np.zeros(iface.ins, dtype=np.float32)
         self.rec_q = None
         self.writer = None
-        self.files = []
+        self.tracks = []
         self.frames = 0
+        self.part_frames = 0
+        self.ov_frames = 0
         self.xruns = 0
         self.error = ""
 
@@ -42,6 +121,8 @@ class Engine:
         self.rec_started = 0.0
         self.take_dir = None
         self.take_meta = None
+        self.split_frames = 0
+        self.max_blocks = 0
 
     # ---------- streams ----------
     def check_rate(self, ifaces, rate):
@@ -92,7 +173,10 @@ class Engine:
             np.maximum(st.peaks, np.abs(indata).max(axis=0), out=st.peaks)
             q = st.rec_q
             if q is not None:
-                q.put(indata.copy())
+                if q.qsize() > self.max_blocks:
+                    st.error = st.error or "The drive couldn't keep up."
+                else:
+                    q.put(indata.copy())
         return cb
 
     def read_peaks(self):
@@ -119,11 +203,24 @@ class Engine:
     def xruns(self):
         return sum(st.xruns for st in self.states.values())
 
+    def problem(self):
+        """While recording: the first write or speed problem, or ''."""
+        if not self.recording:
+            return ""
+        for st in self.states.values():
+            if st.tracks and st.error:
+                return st.error
+        return ""
+
     # ---------- recording ----------
-    def start_recording(self, take_dir, tracks, bits, meta):
+    def start_recording(self, take_dir, tracks, bits, meta, fat32=False):
         """tracks: list of dicts {short, chans: [0-based channel indexes], file}."""
         subtype = SUBTYPES[bits]
         bps = BYTES_PER_SAMPLE[bits]
+        max_nch = max((len(t["chans"]) for t in tracks), default=1)
+        # same split point for every track, so parts line up across tracks
+        self.split_frames = int(FAT32_SPLIT // (bps * max_nch)) if fat32 else 0
+        self.max_blocks = int(MAX_BACKLOG * self.rate / BLOCK)
         by_iface = {}
         for t in tracks:
             by_iface.setdefault(t["short"], []).append(t)
@@ -132,15 +229,13 @@ class Engine:
                 st = self.states.get(short)
                 if st is None or st.stream is None:
                     continue
-                st.files = []
-                st.frames = 0
+                st.tracks, st.frames, st.part_frames, st.ov_frames, st.error = [], 0, 0, 0, ""
                 for t in tlist:
                     nch = len(t["chans"])
                     projected = self.rate * bps * nch * 3600 * PLAN_HOURS
-                    fmt = "RF64" if projected > WAV_LIMIT else "WAV"
-                    f = soundfile.SoundFile(os.path.join(take_dir, t["file"]), mode="w",
-                                            samplerate=self.rate, channels=nch, subtype=subtype, format=fmt)
-                    st.files.append((list(t["chans"]), f))
+                    fmt = "RF64" if projected > WAV_LIMIT and not fat32 else "WAV"
+                    base = t["file"][:-4]
+                    st.tracks.append(_Track(list(t["chans"]), base, take_dir, self.rate, subtype, fmt, nch))
                 q = queue.Queue()
                 st.writer = threading.Thread(target=self._writer, args=(st, q), daemon=True)
                 st.writer.start()
@@ -157,18 +252,45 @@ class Engine:
 
     def _writer(self, st, q):
         last_flush = time.monotonic()
+        sec = int(self.rate)
         while True:
             block = q.get()
             if block is None:
                 break
-            for chans, f in st.files:
-                f.write(block[:, chans])
-            st.frames += len(block)
-            now = time.monotonic()
-            if now - last_flush > 2.0:      # limit what a power cut can lose
-                for _, f in st.files:
-                    f.flush()
-                last_flush = now
+            if st.error:
+                continue          # stopped writing: drain until the recorder stops
+            try:
+                n, pos = len(block), 0
+                while pos < n:
+                    take = n - pos
+                    if self.split_frames:
+                        if st.part_frames >= self.split_frames:
+                            for tr in st.tracks:
+                                tr.next_part()
+                            st.part_frames = 0
+                        take = min(take, self.split_frames - st.part_frames)
+                    chunk = block[pos:pos + take]
+                    for tr in st.tracks:
+                        tr.file.write(chunk[:, tr.chans])
+                    st.part_frames += take
+                    pos += take
+                st.frames += n
+                for tr in st.tracks:
+                    tr.ov_peak = max(tr.ov_peak, float(np.abs(block[:, tr.chans]).max()))
+                st.ov_frames += n
+                if st.ov_frames >= sec:
+                    st.ov_frames -= sec
+                    for tr in st.tracks:
+                        tr.ov.write(bytes([peak_byte(tr.ov_peak)]))
+                        tr.ov_peak = 0.0
+                now = time.monotonic()
+                if now - last_flush > 2.0:      # limit what a power cut can lose
+                    for tr in st.tracks:
+                        tr.file.flush()
+                        tr.ov.flush()
+                    last_flush = now
+            except Exception as e:
+                st.error = describe_error(e)
 
     def stop_recording(self):
         if not self.recording:
@@ -181,12 +303,15 @@ class Engine:
                 q.put(None)
         for st in self.states.values():
             if st.writer is not None:
-                st.writer.join(timeout=10)
+                st.writer.join(timeout=15)
                 st.writer = None
             frames = max(frames, st.frames)
+        parts = max((tr.part for st in self.states.values() for tr in st.tracks), default=1)
         self._close_files()
         self.recording = False
         duration = frames / float(self.rate) if self.rate else 0
+        if parts > 1:
+            self.take_meta["parts"] = parts
         self._write_meta(duration=duration)
         meta = dict(self.take_meta or {})
         meta["duration"] = duration
@@ -195,71 +320,177 @@ class Engine:
 
     def _close_files(self):
         for st in self.states.values():
-            for _, f in st.files:
-                try:
-                    f.close()
-                except Exception:
-                    pass
-            st.files = []
+            for tr in st.tracks:
+                tr.close()
+            st.tracks = []
 
     def _write_meta(self, duration):
+        """Write take.json safely: a failed write never leaves a broken file."""
         if not self.take_dir or self.take_meta is None:
             return
         m = dict(self.take_meta)
         m["duration"] = round(duration, 2)
+        path = os.path.join(self.take_dir, "take.json")
         try:
-            with open(os.path.join(self.take_dir, "take.json"), "w") as f:
+            with open(path + ".tmp", "w") as f:
                 json.dump(m, f, indent=2)
+            os.replace(path + ".tmp", path)
         except OSError:
-            pass
+            try:
+                os.remove(path + ".tmp")
+            except OSError:
+                pass
 
     def elapsed(self):
         return time.monotonic() - self.rec_started if self.recording else 0.0
 
 
+# ---------------------------------------------------------------- overview (for scrubbing)
+
+def load_overview(take_dir, bases):
+    """{base: np.uint8 array, one value per second} for tracks whose overview exists."""
+    out = {}
+    for b in bases:
+        try:
+            with open(os.path.join(take_dir, OVERVIEW_DIR, b + ".peaks"), "rb") as f:
+                out[b] = np.frombuffer(f.read(), dtype=np.uint8)
+        except OSError:
+            pass
+    return out
+
+
+def build_overview(take_dir, groups, progress=None):
+    """Make missing overviews by reading the WAVs (for takes recorded before overviews existed)."""
+    os.makedirs(os.path.join(take_dir, OVERVIEW_DIR), exist_ok=True)
+    total = sum(soundfile.info(os.path.join(take_dir, p)).frames for _, parts in groups for p in parts) or 1
+    done = 0
+    for base, parts in groups:
+        vals = bytearray()
+        for p in parts:
+            path = os.path.join(take_dir, p)
+            rate = soundfile.info(path).samplerate
+            for blk in soundfile.blocks(path, blocksize=rate, dtype="float32", always_2d=True):
+                vals.append(peak_byte(float(np.abs(blk).max()) if len(blk) else 0.0))
+                done += len(blk)
+                if progress:
+                    progress(done / total)
+        with open(os.path.join(take_dir, OVERVIEW_DIR, base + ".peaks"), "wb") as f:
+            f.write(bytes(vals))
+
+
+def track_durations(take_dir, groups):
+    """{base: seconds} from the WAV files themselves."""
+    out = {}
+    for base, parts in groups:
+        secs = 0.0
+        for p in parts:
+            try:
+                i = soundfile.info(os.path.join(take_dir, p))
+                secs += i.frames / float(i.samplerate)
+            except Exception:
+                pass
+        out[base] = secs
+    return out
+
+
+# ---------------------------------------------------------------- playback
+
+class _PlayTrack:
+    """One track, possibly split over several part files, read as one stream."""
+
+    def __init__(self, paths):
+        self.paths = paths
+        self.lengths = [soundfile.info(p).frames for p in paths]
+        self.idx = 0
+        self.f = soundfile.SoundFile(paths[0])
+        self.channels = self.f.channels
+        self.rate = self.f.samplerate
+
+    @property
+    def frames(self):
+        return sum(self.lengths)
+
+    def seek(self, frame):
+        for i, n in enumerate(self.lengths):
+            if frame < n or i == len(self.lengths) - 1:
+                if i != self.idx:
+                    self.f.close()
+                    self.idx = i
+                    self.f = soundfile.SoundFile(self.paths[i])
+                self.f.seek(max(0, min(frame, n)))
+                return
+            frame -= n
+
+    def read(self, frames):
+        d = self.f.read(frames, dtype="float32", always_2d=True)
+        while len(d) < frames and self.idx < len(self.paths) - 1:
+            self.f.close()
+            self.idx += 1
+            self.f = soundfile.SoundFile(self.paths[self.idx])
+            more = self.f.read(frames - len(d), dtype="float32", always_2d=True)
+            d = np.concatenate([d, more]) if len(d) else more
+        return d
+
+    def close(self):
+        try:
+            self.f.close()
+        except Exception:
+            pass
+
+
 class Player:
-    """Plays every track of a take, mixed down to stereo."""
+    """Plays every track of a take, mixed down to stereo. Can start anywhere and seek."""
 
     def __init__(self, sd):
         self.sd = sd
         self.stream = None
-        self.files = []
+        self.tracks = []
         self.pos = 0
         self.rate = 48000
         self.duration = 0.0
         self.take_dir = None
         self.done = False
+        self.seek_req = None
 
     @property
     def playing(self):
         return self.stream is not None and not self.done
 
-    def play(self, take, device_index, device_channels):
+    def play(self, take, device_index, device_channels, start=0.0):
         """Return '' on success or an error message."""
         self.stop()
-        paths = [os.path.join(take["dir"], n) for n in take.get("files", [])]
-        if not paths:
+        groups = group_tracks(take.get("files", []))
+        if not groups:
             return "This take has no audio files."
         try:
-            self.files = [soundfile.SoundFile(p) for p in paths]
+            self.tracks = [_PlayTrack([os.path.join(take["dir"], p) for p in parts]) for _, parts in groups]
         except Exception as e:
-            self.files = []
+            self.stop()
             return f"Couldn't open the take: {e}"
-        self.rate = self.files[0].samplerate
-        self.duration = max(f.frames for f in self.files) / float(self.rate)
-        self.pos = 0
+        self.rate = self.tracks[0].rate
+        self.duration = max(t.frames for t in self.tracks) / float(self.rate)
+        self.pos = int(max(0.0, min(start, self.duration)) * self.rate)
+        for t in self.tracks:
+            t.seek(self.pos)
         self.done = False
+        self.seek_req = None
         self.take_dir = take["dir"]
         nout = max(2, int(device_channels or 2))
-        gain = 1.0 / max(1.0, np.sqrt(len(self.files)))
-        files = self.files
+        gain = 1.0 / max(1.0, np.sqrt(len(self.tracks)))
+        tracks = self.tracks
         stop_exc = getattr(self.sd, "CallbackStop", Exception)
 
         def cb(outdata, frames, t, status):
+            req = self.seek_req
+            if req is not None:
+                self.seek_req = None
+                for tr in tracks:
+                    tr.seek(req)
+                self.pos = req
             outdata.fill(0)
             alive = False
-            for f in files:
-                d = f.read(frames, dtype="float32", always_2d=True)
+            for tr in tracks:
+                d = tr.read(frames)
                 n = len(d)
                 if n == frames:
                     alive = True
@@ -286,6 +517,9 @@ class Player:
             return f"This output can't play the take ({e})."
         return ""
 
+    def seek(self, seconds):
+        self.seek_req = int(max(0.0, min(seconds, self.duration)) * self.rate)
+
     def position(self):
         return min(self.duration, self.pos / float(self.rate)) if self.rate else 0
 
@@ -297,11 +531,8 @@ class Player:
             except Exception:
                 pass
         self.stream = None
-        for f in self.files:
-            try:
-                f.close()
-            except Exception:
-                pass
-        self.files = []
+        for t in self.tracks:
+            t.close()
+        self.tracks = []
         self.take_dir = None
         self.done = False

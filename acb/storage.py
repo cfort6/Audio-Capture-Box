@@ -210,3 +210,13 @@ def purge_oldest(rec_dir):
     n, _, size = items[0]
     delete_forever(rec_dir, n)
     return size
+
+
+def fs_type(path):
+    """Filesystem type of the drive holding path, e.g. 'ext4', 'vfat', 'exfat'."""
+    r = _run(["findmnt", "-no", "FSTYPE", "-T", path], timeout=5)
+    return (r.stdout.strip().lower() if r and r.returncode == 0 else "")
+
+
+def take_size(take_dir):
+    return dir_size(take_dir)

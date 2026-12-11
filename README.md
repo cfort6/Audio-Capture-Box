@@ -14,6 +14,13 @@ Built for a Pi 4 with the Waveshare 4.3" DSI touchscreen (800×480), but any
 - 44.1 / 48 / 96 kHz, 16 / 24-bit or 32-bit float
 - Records to the SD card or a USB thumb drive, with time remaining calculated from free space
 - Plays back takes through the headphone jack or an interface's outputs
+- Tap a take to see an overview of every track across the whole recording, check that every
+  track recorded the full length, and scrub anywhere (drag, or ±10 s / ±1 min)
+- Delete takes on the device itself (they go to a Trash that's cleared automatically when
+  space is needed), with no Wi-Fi needed
+- Stops safely before the drive fills up, and keeps everything recorded so far if the drive
+  fills, is unplugged or can't keep up. On FAT32 drives, long tracks continue in
+  `_part2.wav`, `_part3.wav`… files before the 4 GB limit (exFAT avoids this)
 - Joins Wi-Fi from the screen (on-screen keyboard)
 - **Send to computer:** download recordings in a web browser, or copy them with `scp`
 

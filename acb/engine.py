@@ -12,7 +12,10 @@ Safety while recording:
     Pi out of memory. Only the channels that are ON are kept;
   - on FAT32 drives (4 GB file limit) each track continues in a new file
     (name_part2.wav, ...) before it reaches the limit, all tracks at the same moment;
-  - files are flushed every 2 s, so a power cut loses at most a couple of seconds.
+  - every 2 s each file's header is updated and the file is synced to the drive,
+    so a power cut loses at most a couple of seconds, and take.json says
+    "recording" until a normal stop. On the next start, recovery.py fixes up any
+    take that was cut off.
 
 While recording it also saves an overview of every track (one loudness value per
 second, in overview/<track>.peaks) so long takes can be scrubbed instantly.
@@ -26,6 +29,7 @@ import queue
 import re
 import threading
 import time
+import uuid
 
 import numpy as np
 import soundfile
@@ -41,6 +45,8 @@ BACKLOG_MIN = 32 * 1024 * 1024
 BACKLOG_MAX = 512 * 1024 * 1024
 OVERVIEW_DIR = "overview"
 PART_RE = re.compile(r"^(.*?)(?:_part(\d+))?\.wav$", re.I)
+SESSION = uuid.uuid4().hex          # this run of the program (see recovery.py)
+SFC_UPDATE_HEADER_NOW = 0x1060
 
 
 def peak_byte(peak):
@@ -72,6 +78,18 @@ def describe_error(e):
     return f"Couldn't write to the drive ({text[:60]})."
 
 
+def _sync_dir(path):
+    """Make sure new files in a folder survive a power cut (their names, not just their data)."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
 def group_tracks(names):
     """['A_01.wav', 'A_01_part2.wav', 'A_02.wav'] -> [('A_01', ['A_01.wav', 'A_01_part2.wav']), ('A_02', [...])]"""
     groups = {}
@@ -100,10 +118,21 @@ class _Track:
         return soundfile.SoundFile(os.path.join(self.take_dir, name), mode="w", samplerate=self.rate,
                                    channels=self.nch, subtype=self.subtype, format=self.fmt)
 
+    def sync(self):
+        """Make the header match what's written, then push everything to the drive."""
+        try:
+            soundfile._snd.sf_command(self.file._file, SFC_UPDATE_HEADER_NOW, soundfile._ffi.NULL, 0)
+        except Exception:
+            pass
+        self.file.flush()           # libsndfile's sf_write_sync: also fsyncs the file
+        self.ov.flush()
+        os.fsync(self.ov.fileno())
+
     def next_part(self):
         self.file.close()
         self.part += 1
         self.file = self._open()
+        _sync_dir(self.take_dir)
 
     def close(self):
         for f in (self.file, self.ov):
@@ -276,7 +305,11 @@ class Engine:
         self.take_dir = take_dir
         self.take_meta = dict(meta)
         self.take_meta["created"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        self.take_meta["status"] = "recording"
+        self.take_meta["session"] = SESSION
         self._write_meta(duration=0)
+        _sync_dir(take_dir)
+        _sync_dir(os.path.join(take_dir, OVERVIEW_DIR))
 
     def _writer(self, st, q):
         last_flush = time.monotonic()
@@ -316,8 +349,7 @@ class Engine:
                 now = time.monotonic()
                 if now - last_flush > 2.0:      # limit what a power cut can lose
                     for tr in st.tracks:
-                        tr.file.flush()
-                        tr.ov.flush()
+                        tr.sync()
                     last_flush = now
             except Exception as e:
                 st.error = describe_error(e)
@@ -342,6 +374,8 @@ class Engine:
         duration = frames / float(self.rate) if self.rate else 0
         if parts > 1:
             self.take_meta["parts"] = parts
+        self.take_meta["status"] = "complete"
+        self.take_meta.pop("session", None)
         self._write_meta(duration=duration)
         meta = dict(self.take_meta or {})
         meta["duration"] = duration
@@ -364,6 +398,8 @@ class Engine:
         try:
             with open(path + ".tmp", "w") as f:
                 json.dump(m, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(path + ".tmp", path)
         except OSError:
             try:

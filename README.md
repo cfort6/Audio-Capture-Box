@@ -21,6 +21,12 @@ Built for a Pi 4 with the Waveshare 4.3" DSI touchscreen (800×480), but any
 - Stops safely before the drive fills up, and keeps everything recorded so far if the drive
   fills, is unplugged or can't keep up. On FAT32 drives, long tracks continue in
   `_part2.wav`, `_part3.wav`… files before the 4 GB limit (exFAT avoids this)
+- **Survives power cuts:** file headers are updated and synced to the drive every 2 seconds.
+  If power is cut, the take is repaired automatically on the next start, losing at most
+  the last couple of seconds
+- **Opens in your DAW:** each take includes a Reaper project (`Take-3.rpp`) with every track
+  named and lined up. In other DAWs, drag all the WAVs in at the start; every file
+  starts at the same moment
 - Joins Wi-Fi from the screen (on-screen keyboard)
 - **Send to computer:** download recordings in a web browser, or copy them with `scp`
 
@@ -56,8 +62,11 @@ Each take is a folder with one WAV per track plus a `take.json` with its setting
 
 ```
 ~/recordings/2026-11-21_201530_Take-3/
-    UMC_01.wav  UMC_02.wav  UMC_03-04.wav  take.json
+    UMC_01.wav  UMC_02.wav  UMC_03-04.wav  Take-3.rpp  take.json
 ```
+
+`take.json` says `"status": "complete"` after a normal stop, or `"recovered"` if the
+take was cut off by a power cut and repaired on the next start.
 
 On a USB drive the same folders go in `recordings/` at the top of the drive.
 Files that could pass 4 GB (very long, high-resolution sets) are written as RF64,

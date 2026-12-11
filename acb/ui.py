@@ -12,7 +12,7 @@ import time
 
 import pygame
 
-from . import __version__, devices, fbdisplay, storage
+from . import __version__, daw, devices, fbdisplay, recovery, storage
 from .engine import BYTES_PER_SAMPLE, Engine, Player, build_overview, group_tracks, load_overview, track_durations
 from .settings import Settings
 from .share import PORT, Share
@@ -171,6 +171,7 @@ class App:
         self.take_pos = 0.0          # where playback starts on the take screen
         self.scrub_x = None          # finger position while scrubbing
         self.low_warned = False
+        self.recovery_checked = set()    # recording folders already checked for cut-off takes
 
         self.wifi_ssid, self.wifi_ip = None, ""
         self.last_wifi = 0
@@ -395,6 +396,7 @@ class App:
     def refresh_disk(self, sync=False):
         recording, rec_dest, rec_bps = self.engine.recording, self.rec_dest, self.rec_bps
         reserve = self.S["reserve_gb"] * 1e9
+        checked = self.recovery_checked
 
         def work():
             usb = None if self.simulate else storage.find_usb_drive()
@@ -410,18 +412,29 @@ class App:
                     if not storage.purge_oldest(d):
                         break
                     purged += 1
+            # Fix up takes cut off by a power cut (once per folder; never the take being recorded).
+            recovered = []
+            for v in dirs.values():
+                if v not in checked:
+                    recovered += recovery.recover_all(v)
+                    checked.add(v)
             free = {k: storage.free_bytes(v) for k, v in dirs.items()}
             trash = {k: storage.trash_bytes(v) for k, v in dirs.items()}
-            return usb, free, trash, purged
+            return usb, free, trash, purged, recovered
 
         def done(res):
             self.disk_busy = False
             if isinstance(res, Exception):
                 return
-            usb, free, trash, purged = res
+            usb, free, trash, purged, recovered = res
             self.usb_root = usb
             self.free = {"sd": free.get("sd", 0), "usb": free.get("usb", 0)}
             self.trash = {"sd": trash.get("sd", 0), "usb": trash.get("usb", 0)}
+            if recovered:
+                r = recovered[-1]
+                more = f" (and {len(recovered) - 1} more)" if len(recovered) > 1 else ""
+                self.toast(f"Recovered {r.get('name', 'a take')}{more} after a power cut: "
+                           f"{hms(r.get('duration', 0))} saved.", 8)
             if purged:
                 self.toast(f"Made room by clearing {purged} take{'s' if purged != 1 else ''} out of the Trash.")
 
@@ -549,6 +562,8 @@ class App:
 
     def stop_recording(self, reason=None):
         meta = self.engine.stop_recording()
+        if meta:
+            daw.write_sessions(meta["dir"], meta)
         self.refresh_disk()
         if meta:
             self.toast(reason or f"Saved {meta.get('name', 'take')} ({hms(meta.get('duration', 0))}) to the {meta.get('dest', 'drive')}")
@@ -1251,6 +1266,8 @@ class App:
                 ov["check_ok"] = False
             else:
                 ov["check"] = f"All {len(durs)} tracks recorded the full {hms(longest)}."
+            if t.get("status") == "recovered":
+                ov["check"] = "Recovered after a power cut. " + ov["check"]
             ov["state"] = ""
         self.bg(work, done)
 

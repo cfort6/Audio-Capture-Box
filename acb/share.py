@@ -22,7 +22,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote
 
-from . import storage
+from . import daw, storage
 
 PORT = 8080
 SAFE = re.compile(r"^[A-Za-z0-9._ -]+$")
@@ -222,7 +222,8 @@ def render_index(root):
         lines_html = "".join(f'<div class="line">{e(x)}</div>' for x in lines if x)
         out.append(f"""<section class="take">
 <div class="take-head"><div class="grow"><h3>{e(name)}</h3>{lines_html}
-<div class="line muted">Folder: <code>{e(folder)}</code></div></div>
+<div class="line muted">Folder: <code>{e(folder)}</code></div>
+<div class="line muted">Includes a Reaper project (.rpp) with every track named and lined up.</div></div>
 <div class="actions">
 <a class="btn btn-primary" href="/zip/{quote(folder)}" download>{ICON_DL}Download whole take</a>
 <button type="button" class="btn btn-danger" onclick="ask('/delete/{quote(folder)}', {js_str(f'{name} and its {len(files)} files will be moved to the Trash.')})">{ICON_TRASH}Delete take</button>
@@ -326,10 +327,15 @@ class _Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 # WAVs barely compress, so store them as-is: fast on the Pi.
                 with zipfile.ZipFile(self.wfile, "w", zipfile.ZIP_STORED, allowZip64=True) as z:
-                    for fn in sorted(os.listdir(folder)):
+                    names = sorted(os.listdir(folder))
+                    for fn in names:
                         p = os.path.join(folder, fn)
-                        if os.path.isfile(p) and (fn.lower().endswith(".wav") or fn == "take.json"):
+                        if os.path.isfile(p) and (fn.lower().endswith((".wav", ".rpp")) or fn == "take.json"):
                             z.write(p, arcname=f"{parts[1]}/{fn}")
+                    if not any(n.lower().endswith(".rpp") for n in names):
+                        # older take: make the DAW sessions now
+                        for fn, text in daw.session_files(folder, read_take(folder)[0]).items():
+                            z.writestr(f"{parts[1]}/{fn}", text)
             else:
                 self.send_error(404, "Not found")
         except (BrokenPipeError, ConnectionResetError):

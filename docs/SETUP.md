@@ -127,7 +127,7 @@ git pull
 
 It pauses the recorder during the copy, and checks the new card before saying it's done. It asks three things:
 
-1. **Which drive is the card reader** (usually `sda`).
+1. **Which drive is the card reader** (usually `sdb`; check the size matches the blank card).
 2. **Confirm erasing it.**
 3. **Whether to remove saved Wi-Fi.** Say **y** for units going to other people.
 

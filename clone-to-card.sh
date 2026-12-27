@@ -9,7 +9,7 @@
 # This Pi (the "master") is not changed.
 #
 # Usage:   ./clone-to-card.sh            (asks which drive)
-#          ./clone-to-card.sh sda        (card reader is /dev/sda)
+#          ./clone-to-card.sh sdb        (card reader is /dev/sdb)
 set -euo pipefail
 
 MASTER_USER="${SUDO_USER:-$USER}"
@@ -56,7 +56,7 @@ if [ -z "$DEV" ]; then
   echo
   lsblk -d -o NAME,SIZE,TRAN,MODEL | grep -v -E '^(mmcblk|loop|zram|ram)' || true
   echo
-  read -r -p "Which drive is the blank card in the USB reader (e.g. sda)? " DEV
+  read -r -p "Which drive is the blank card in the USB reader (usually sdb)? " DEV
 fi
 DEV="${DEV#/dev/}"
 if [ ! -b "/dev/$DEV" ] || [[ "$DEV" == mmcblk* ]]; then

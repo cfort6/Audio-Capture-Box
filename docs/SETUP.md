@@ -68,6 +68,17 @@ sudo reboot
 Sets up the Plymouth boot image and loads the screen driver early. It stops before changing
 boot settings if anything fails, so it can't leave the Pi stuck.
 
+### 5b. Only if you use the 3.5" screen
+
+```bash
+./install-lcd35.sh
+sudo reboot
+```
+
+After the reboot, touch the 5 targets to line up the touchscreen (press firmly, a fingernail
+works best). If the picture is upside down: `./install-lcd35.sh --flip` and reboot.
+The card still works with the 4.3" screen too; the recorder uses whichever is plugged in.
+
 ### 6. Check it works
 
 - The splash appears about 9 seconds after power-on, and the recorder about 13 seconds after.

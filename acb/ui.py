@@ -17,8 +17,16 @@ from .engine import BYTES_PER_SAMPLE, Engine, Player, build_overview, group_trac
 from .settings import Settings
 from .share import PORT, Share
 
+# Screen layout size. The 4.3" screen shows it 1:1. On the 3.5" 480x320 screen the same
+# screens are laid out at 720x480 (same 3:2 shape) with larger text, then shrunk by 2/3.
 W, H = 800, 480
 FPS = 25
+BOOST = 1.0          # text size multiplier (larger on the small screen)
+
+
+def use_compact_layout():
+    global W, H, FPS, BOOST
+    W, H, FPS, BOOST = 720, 480, 12, 1.2
 
 C = {
     "bg": (14, 16, 19), "panel": (23, 26, 31), "chip": (28, 32, 38), "line": (35, 39, 46),
@@ -87,6 +95,7 @@ class Fonts:
         }
 
     def get(self, size, bold=False, mono=False):
+        size = int(round(size * BOOST))
         k = (size, bold, mono)
         f = self.cache.get(k)
         if f is None:
@@ -101,23 +110,31 @@ class Fonts:
 
 
 class App:
-    def __init__(self, sd, wifi, ifaces_provider, simulate=False, windowed=False):
+    def __init__(self, sd, wifi, ifaces_provider, simulate=False, windowed=False, compact=False):
         self.sd = sd
         self.wifi = wifi
         self.simulate = simulate
         self.ifaces_provider = ifaces_provider
         self.fb = None
         self.touch = None
+        self.window = None
+        self.out_size = None         # physical size when the layout is shrunk to fit (3.5" screen)
         mode = os.environ.get("ACB_DISPLAY", "auto")
+        compact = compact or os.environ.get("ACB_LAYOUT") == "compact"
         if not windowed and mode in ("auto", "fb") and fbdisplay.available():
-            # Draw off-screen and copy each frame to /dev/fb0; read touch via evdev.
+            # Draw off-screen and copy each frame to the framebuffer; read touch via evdev.
             os.environ["SDL_VIDEODRIVER"] = "dummy"
             pygame.display.init()
             pygame.font.init()
-            self.surf = pygame.display.set_mode((W, H))
-            self.fb = fbdisplay.FrameBuffer()
-            print(f"Display: framebuffer {self.fb.w}x{self.fb.h} {self.fb.bpp}-bit")
-            self.touch = fbdisplay.TouchReader(W, H)
+            dev, kind = fbdisplay.pick()
+            self.fb = fbdisplay.FrameBuffer(dev)
+            print(f"Display: {dev} {self.fb.w}x{self.fb.h} {self.fb.bpp}-bit, touch: {kind}")
+            if compact or self.fb.w <= 480:
+                use_compact_layout()
+                self.out_size = (self.fb.w, self.fb.h)
+            pygame.display.set_mode((W, H))
+            self.surf = pygame.Surface((W, H))
+            self.touch = fbdisplay.TouchReader(W, H, kind)
             self.touch.start()
         else:
             if not windowed:
@@ -125,7 +142,11 @@ class App:
             pygame.display.init()
             pygame.font.init()
             flags = 0 if windowed else pygame.FULLSCREEN
-            self.surf = pygame.display.set_mode((W, H), flags)
+            if compact:
+                use_compact_layout()
+                self.out_size = (480, 320)
+            self.window = pygame.display.set_mode(self.out_size or (W, H), flags)
+            self.surf = pygame.Surface((W, H)) if self.out_size else self.window
             pygame.display.set_caption("Audio Capture Box")
             if not windowed:
                 pygame.mouse.set_visible(False)
@@ -172,6 +193,8 @@ class App:
         self.scrub_x = None          # finger position while scrubbing
         self.low_warned = False
         self.recovery_checked = set()    # recording folders already checked for cut-off takes
+        self.cal = None                  # touch calibration in progress
+        self.cal_offered = False
 
         self.wifi_ssid, self.wifi_ip = None, ""
         self.last_wifi = 0
@@ -571,6 +594,83 @@ class App:
                  f"It's been recording for {hms(self.engine.elapsed())}.", "Stop", stop)
         self.confirm["stop"] = True
 
+    # ---------- touch calibration (resistive 3.5" screen)
+    CAL_POINTS = ((0.1, 0.12), (0.9, 0.12), (0.9, 0.88), (0.1, 0.88), (0.5, 0.5))
+
+    def resistive_touch(self):
+        if self.touch:
+            return fbdisplay.is_resistive(self.touch.name)
+        return self.simulate and self.out_size is not None      # lets the small layout be tried on a computer
+
+    def start_calibration(self):
+        self.cal = {"i": 0, "raw": [], "back": self.screen if self.screen != "calibrate" else "main",
+                    "msg": "", "can_cancel": bool(self.touch and self.touch.matrix) or self.touch is None}
+        if self.touch:
+            self.touch.raw_listener = lambda raw: self.ui_q.put(lambda: self.cal_tap(raw))
+        self.screen = "calibrate"
+
+    def cal_cancel_rect(self):
+        return pygame.Rect(W // 2 - 80, H - 70, 160, 48)      # hidden while a target is at the bottom
+
+    def cal_tap(self, raw):
+        c = self.cal
+        if not c or self.screen != "calibrate":
+            return
+        # With an earlier calibration, a tap on Cancel still works.
+        if c["can_cancel"] and self.touch and self.touch.matrix and self.CAL_POINTS[c["i"]][1] != 0.88:
+            a, b, cc, d, e, f = self.touch.matrix
+            pos = ((a * raw[0] + b * raw[1] + cc) * W, (d * raw[0] + e * raw[1] + f) * H)
+            if self.cal_cancel_rect().collidepoint(pos):
+                return self.end_calibration(saved=False)
+        c["raw"].append(raw)
+        c["i"] += 1
+        if c["i"] < len(self.CAL_POINTS):
+            return
+        m = fbdisplay.fit_calibration(c["raw"], self.CAL_POINTS)
+        # How far off is each tap with the new calibration? (as a share of the screen)
+        err = max(math.hypot(m[0] * rx + m[1] * ry + m[2] - tx, m[3] * rx + m[4] * ry + m[5] - ty)
+                  for (rx, ry), (tx, ty) in zip(c["raw"], self.CAL_POINTS))
+        if err > 0.05:
+            c.update(i=0, raw=[], msg="Those taps didn't line up. Let's try again: press firmly on the center of each target.")
+            return
+        if self.touch:
+            fbdisplay.save_calibration(self.touch.name, m)
+            self.touch.reload_calibration()
+        self.end_calibration(saved=True)
+
+    def end_calibration(self, saved):
+        back = self.cal["back"] if self.cal else "main"
+        if self.touch:
+            self.touch.raw_listener = None
+        self.cal = None
+        self.screen = back
+        if saved:
+            self.toast("Touch calibrated. To redo it: Settings → Calibrate touch.", 5)
+
+    def draw_calibrate(self, now):
+        c = self.cal
+        self.surf.fill((0, 0, 0))
+        tx, ty = self.CAL_POINTS[min(c["i"], len(self.CAL_POINTS) - 1)]
+        x, y = int(tx * W), int(ty * H)
+        pygame.draw.circle(self.surf, C["red"], (x, y), 22, 3)
+        pygame.draw.line(self.surf, C["text"], (x - 34, y), (x + 34, y), 2)
+        pygame.draw.line(self.surf, C["text"], (x, y - 34), (x, y + 34), 2)
+        pygame.draw.circle(self.surf, C["text"], (x, y), 3)
+        top = 300 if ty == 0.5 else 150          # keep the words away from the target
+        self.text("Touch calibration", (W // 2, top), 18, bold=True, anchor="center")
+        msg = c["msg"] or "Press firmly on the center of each target. A fingernail or stylus works best."
+        yy = top + int(30 * BOOST)
+        for ln in self.wrap(msg, 13, W - 240):
+            self.text(ln, (W // 2, yy), 13, C["soft"], anchor="center")
+            yy += int(18 * BOOST)
+        self.text(f"{c['i'] + 1} of {len(self.CAL_POINTS)}", (W // 2, yy + 8), 13, C["muted"], anchor="center")
+        if c["can_cancel"] and ty != 0.88:
+            r = self.cal_cancel_rect()
+            self.rrect(r, C["btn"], 10, C["btnb"])
+            self.text("Cancel", r.center, 14, C["soft"], True, anchor="center")
+            if not self.touch:
+                self.hit(r, lambda: self.end_calibration(saved=False))
+
     def stop_recording(self, reason=None):
         if self.confirm and self.confirm.get("stop"):
             self.confirm = None          # stopped some other way while the box was open
@@ -604,15 +704,12 @@ class App:
                     except queue.Empty:
                         break
                 for ev in pygame.event.get():
-                    self.handle(ev)
+                    self.handle(self.from_window(ev))
                 self.update(now)
                 self.draw(now)
-                if self.fb:
-                    self.fb.show(self.surf)
-                else:
-                    pygame.display.flip()
+                shown = self.present()
                 if screenshot_dir and now >= shot_t:
-                    pygame.image.save(self.surf, os.path.join(screenshot_dir, f"{shot_i}_{self.screen}.png"))
+                    pygame.image.save(shown, os.path.join(screenshot_dir, f"{shot_i}_{self.screen}.png"))
                     shot_i += 1
                     if shot_i >= len(shots):
                         break
@@ -635,7 +732,35 @@ class App:
                 self.fb.close()
             pygame.quit()
 
+    def present(self):
+        """Put the frame on the screen (shrunk to fit on the 3.5" screen). Returns what was shown."""
+        out = self.surf
+        if self.out_size:
+            out = pygame.transform.smoothscale(self.surf, self.out_size)
+        if self.fb:
+            self.fb.show(out)
+        else:
+            if out is not self.window:
+                self.window.blit(out, (0, 0))
+            pygame.display.flip()
+        return out
+
+    def from_window(self, ev):
+        """Mouse positions in a shrunk window (testing the small layout on a computer) -> layout positions."""
+        if self.window is not None and self.out_size and hasattr(ev, "pos"):
+            sx, sy = W / self.out_size[0], H / self.out_size[1]
+            d = dict(ev.dict)
+            d["pos"] = (int(ev.pos[0] * sx), int(ev.pos[1] * sy))
+            if "rel" in d:
+                d["rel"] = (int(d["rel"][0] * sx), int(d["rel"][1] * sy))
+            return pygame.event.Event(ev.type, d)
+        return ev
+
     def update(self, now):
+        if (self.touch and self.touch.needs_calibration and not self.cal_offered
+                and self.screen != "calibrate" and not self.engine.recording):
+            self.cal_offered = True          # resistive screen with no calibration yet: do it first
+            self.start_calibration()
         peaks = self.engine.read_peaks()
         dt = 1.0 / FPS
         push = now - self.last_hist >= HIST_EVERY
@@ -694,6 +819,9 @@ class App:
 
     # ------------------------------------------------------------------ input
     def handle(self, ev):
+        if (self.screen == "calibrate" and not self.touch and ev.type == pygame.MOUSEBUTTONUP
+                and not (self.cal["can_cancel"] and self.cal_cancel_rect().collidepoint(ev.pos))):
+            return self.cal_tap((ev.pos[0] / W, ev.pos[1] / H))     # testing on a computer
         if ev.type == pygame.QUIT:
             self.running = False
         elif ev.type == pygame.KEYDOWN and ev.key == pygame.K_ESCAPE:
@@ -745,14 +873,15 @@ class App:
         getattr(self, "draw_" + self.screen)(now)
         if self.confirm:
             self.draw_confirm()
-        if self.toast_msg and now < self.toast_until:
+        if self.toast_msg and now < self.toast_until and self.screen != "calibrate":
             lines = self.wrap(self.toast_msg, 14, 560)
-            h = 16 + 20 * len(lines)
+            lh = int(20 * BOOST)
+            h = 16 + lh * len(lines)
             r = pygame.Rect(0, 0, 600, h)
             r.midbottom = (W // 2, H - 88 if self.screen in ("main", "take") else H - 12)
             self.rrect(r, (40, 45, 54), 10, (70, 78, 90))
             for i, ln in enumerate(lines):
-                self.text(ln, (r.centerx, r.top + 8 + i * 20), 14, C["text"], anchor="midtop")
+                self.text(ln, (r.centerx, r.top + 8 + i * lh), 14, C["text"], anchor="midtop")
 
     def header(self, title, back=None, close=None):
         if back:
@@ -1003,7 +1132,8 @@ class App:
     def draw_settings(self, now):
         pygame.draw.rect(self.surf, C["sheet"], (0, 0, W, H))
         self.header("Recording settings", close=lambda: self.go("main"))
-        lx, rx, cw = 12, 408, 380
+        cw = (W - 36) // 2
+        lx, rx = 12, 24 + cw
         # left column
         self.label("Sample rate", (lx, 58))
         bw = (cw - 12) / 3
@@ -1011,7 +1141,8 @@ class App:
             self.opt_button((lx + i * (bw + 6), 76, bw, 40), rate_label(r), self.S["rate"] == r, lambda rr=r: self.set_rate(rr))
         self.label("Bit depth", (lx, 128))
         for i, b in enumerate((16, 24, 32)):
-            self.opt_button((lx + i * (bw + 6), 146, bw, 40), bit_label(b), self.S["bits"] == b, lambda bb=b: self.S.__setitem__("bits", bb))
+            lab = "32 float" if b == 32 and BOOST > 1 else bit_label(b)       # short form fits the small screen
+            self.opt_button((lx + i * (bw + 6), 146, bw, 40), lab, self.S["bits"] == b, lambda bb=b: self.S.__setitem__("bits", bb))
         self.label("Record to", (lx, 198))
         hw = (cw - 6) / 2
         d = self.dest()
@@ -1020,12 +1151,15 @@ class App:
         usb_ok = self.usb_root is not None
         self.opt_button((lx + hw + 6, 216, hw, 46), "USB drive", d == "usb", lambda: self.S.__setitem__("dest", "usb"),
                         sub=f"{self.available('usb') / 1e9:.1f} GB free" if usb_ok else "Not connected", enabled=usb_ok)
+        if self.resistive_touch():
+            self.label("Touchscreen", (lx, 274))
+            self.opt_button((lx, 292, hw, 44), "Calibrate touch", False, self.start_calibration)
         # right column
         self.label("Wi-Fi", (rx, 58))
         wr = pygame.Rect(rx, 76, cw, 46)
         self.rrect(wr, C["btn"], 8, C["btnb"])
         self.icon_wifi(wr.x + 22, wr.centery - 2, C["text"], off=not self.wifi_ssid, scale=0.9)
-        self.text(self.wifi_ssid or "Not connected", (wr.x + 44, wr.centery - 1), 14, bold=True, anchor="bottomleft", maxw=250)
+        self.text(self.wifi_ssid or "Not connected", (wr.x + 44, wr.centery - 1), 14, bold=True, anchor="bottomleft", maxw=cw - 130)
         self.text(f"Connected · {self.wifi_ip}" if self.wifi_ssid else "Tap to choose a network",
                   (wr.x + 44, wr.centery + 2), 11, C["muted"])
         self.text("Change", (wr.right - 12, wr.centery), 13, C["link"], True, anchor="midright")
@@ -1420,7 +1554,8 @@ class App:
         playing = self.playing_dir == t["dir"]
         ready = not ov["state"]
         x = 12
-        for lab, delta in (("−1 min", -60), ("−10 s", -10)):
+        mn = "1m" if BOOST > 1 else "1 min"       # short form fits the small screen
+        for lab, delta in ((f"−{mn}", -60), ("−10 s", -10)):
             self.button((x, 414, 76, 56), lab, lambda d=delta: self.take_seek(self.take_now() + d), enabled=ready, size=14)
             x += 84
         pr = pygame.Rect(x, 414, 72, 56)
@@ -1431,7 +1566,7 @@ class App:
             self.icon_play(pr.centerx + 2, pr.centery, 22, C["bg"])
         self.hit(pr, self.take_toggle, enabled=ready)
         x += 80
-        for lab, delta in (("+10 s", 10), ("+1 min", 60)):
+        for lab, delta in (("+10 s", 10), (f"+{mn}", 60)):
             self.button((x, 414, 76, 56), lab, lambda d=delta: self.take_seek(self.take_now() + d), enabled=ready, size=14)
             x += 84
         shown = self.take_now() if self.scrub_x is None else (self.scrub_x - lanes_rect.x) / lanes_rect.w * dur
@@ -1474,7 +1609,8 @@ class App:
         self.text("2. Open a web browser and go to:", (x, y), 14, C["soft"]); y += 26
         self.text(url, (x, y), 18, C["link"], True, True, maxw=cw - 32); y += 30
         if ip_url:
-            self.text(f"If that page won't load, use {ip_url}", (x, y), 12, C["muted"], maxw=cw - 32); y += 26
+            self.text("If that page won't load, use:", (x, y), 12, C["muted"], maxw=cw - 32); y += int(16 * BOOST)
+            self.text(ip_url, (x, y), 12, C["muted"], True, True, maxw=cw - 32); y += int(22 * BOOST)
         for ln in self.wrap("3. Click a take to download its WAV files (one per track).", 14, cw - 32):
             self.text(ln, (x, y), 14, C["soft"]); y += 20
         x, y = b.x + 16, b.y + 14

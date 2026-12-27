@@ -81,6 +81,27 @@ On the recorder, tap **Takes → Send to computer**, then either:
 
 (Use your Pi's hostname and username. The screen shows the exact address and command.)
 
+## Using the 3.5" screen (480×320)
+
+The cheaper 3.5" GPIO screens ("3.5inch RPi Display" / Waveshare "3.5inch RPi LCD (A)" type,
+ILI9486 + XPT2046 resistive touch) work too. They plug onto the first 26 GPIO pins.
+
+```bash
+cd ~/Audio-Capture-Box
+git pull
+./install-lcd35.sh
+sudo reboot
+```
+
+On the first start the recorder asks you to touch 5 targets to line up the touchscreen
+(redo it any time: Settings → Calibrate touch). If the picture is upside down, run
+`./install-lcd35.sh --flip` and reboot. `./install-lcd35.sh --remove` undoes it.
+
+The same card works with both screens: the recorder uses whichever one is plugged in and
+switches between the 800×480 layout and the 480×320 one (the same screens, shrunk, with
+larger text). The 3.5" screen updates about 10 times a second, which is plenty for the meters.
+To try the small layout on a computer: `python3 -m acb --simulate --windowed --compact`.
+
 ## Boot image instead of scrolling text
 
 ```bash
@@ -129,6 +150,7 @@ using simulated interfaces and Wi-Fi:
 
 ```bash
 python3 -m acb --simulate --windowed
+python3 -m acb --simulate --windowed --compact     # the 3.5" screen's layout
 ```
 
 ## Known limits (version 0.1)

@@ -18,8 +18,13 @@ musicians, not engineers.
 
 - Raspberry Pi 4, Raspberry Pi OS Lite 64-bit (Debian 13 "Trixie").
 - Waveshare 4.3" DSI capacitive touchscreen, 800×480, with case.
-- Planned: a cheaper 3.5" 480×320 GPIO/SPI resistive screen (a 480×320 layout mockup
-  exists; not in the app yet). Possible cost-down boards: Pi Zero 2 W / CM0, Luckfox (RK3506).
+- Also: 3.5" 480×320 GPIO screen ("3.5inch RPi Display", Waveshare LCD (A) clone): ILI9486 +
+  XPT2046 resistive touch, set up by install-lcd35.sh (DRM ili9486 driver via
+  extras/lcd35/acb-lcd35.dts, GPL-2.0). fbdisplay.pick() chooses the screen that's attached
+  (a DSI touch controller only appears when the 4.3" is really there). On the small screen the
+  UI is laid out at 720×480 with text ×1.2 (ui.use_compact_layout) and shrunk ⅔; resistive
+  touch is calibrated in-app (5 targets, ~/.config/audio-capture-box/touch.json).
+- Possible cost-down boards: Pi Zero 2 W / CM0, Luckfox (RK3506).
 - Test interfaces: Behringer UMC404HD (4 in), XR18 in simulation; Behringer X32 via X-USB is a target.
 - The dev Pi's user is `chris`, hostname `recorder`. Units for other people use user `user`,
   password `1234`; clones get hostname `recorder-XXXX`.
@@ -36,18 +41,19 @@ acb/devices.py    finds ALSA interfaces, short names (abbrev), stereo hints
 acb/storage.py    SD/USB drive paths, takes, trash, free space
 acb/share.py      download web page on port 8080 (+ zip, delete, trash)
 acb/wifi.py       nmcli wrappers
-acb/fbdisplay.py  draws to /dev/fb0 and reads touch with evdev
+acb/fbdisplay.py  picks the screen, draws to its framebuffer, reads touch (evdev) + calibration
 acb/settings.py   JSON settings in ~/.config/audio-capture-box/
 acb/simulate.py   fake interfaces/Wi-Fi so everything runs on any computer
 install.sh        apt packages, polkit rules, systemd service `audio-capture-box`
 install-splash.sh Plymouth boot splash (see warnings below)
+install-lcd35.sh  turns the 3.5" GPIO screen on/off (config.txt between marker lines)
 clone-to-card.sh  copies a working card to a new one for small batches
 docs/SETUP.md     setup and cloning guide (docs/setup-guide.html is the same as a page)
 ```
 
 ## Running and testing
 
-- Simulation (any computer): `python3 -m acb --simulate --windowed`
+- Simulation (any computer): `python3 -m acb --simulate --windowed` (add `--compact` for the 3.5" layout)
 - Screenshots of every screen: `SDL_VIDEODRIVER=dummy python3 -m acb --simulate --screenshots /tmp/shots`
 - On the Pi: `sudo systemctl restart audio-capture-box`, logs with `journalctl -u audio-capture-box -f`.
 - There's no test suite yet; changes have been checked with throwaway scripts against the
@@ -89,7 +95,6 @@ docs/SETUP.md     setup and cloning guide (docs/setup-guide.html is the same as 
 
 ## Roadmap / ideas (not built yet)
 
-- Compact 480×320 layout + SPI screen setup (when the 3.5" screen arrives).
 - Clock sync / resampling across multiple interfaces (known limit today).
 - More DAW formats: Ableton Live set (needs a template saved from Live), DAWproject
   (Bitwig, Studio One, Cubase).

@@ -1,4 +1,4 @@
-"""Start the recorder:  python3 -m acb  [--simulate] [--windowed] [--screenshots DIR]"""
+"""Start the recorder:  python3 -m acb  [--simulate] [--windowed] [--compact] [--calibrate] [--screenshots DIR]"""
 
 import argparse
 import os
@@ -10,6 +10,8 @@ def main():
     p.add_argument("--simulate", action="store_true", help="fake interfaces and Wi-Fi (run on any computer)")
     p.add_argument("--windowed", action="store_true", help="run in a window instead of full screen")
     p.add_argument("--screenshots", metavar="DIR", help="save a PNG of each screen and exit (testing)")
+    p.add_argument("--compact", action="store_true", help="use the 3.5\" 480x320 layout (on the Pi it's chosen automatically)")
+    p.add_argument("--calibrate", action="store_true", help="start with touch calibration (3.5\" resistive screen)")
     args = p.parse_args()
 
     if args.simulate:
@@ -27,7 +29,11 @@ def main():
         provider = lambda: devices.discover(sd)
 
     from .ui import App
-    app = App(sd, wifi, provider, simulate=args.simulate, windowed=args.windowed or bool(args.screenshots))
+    app = App(sd, wifi, provider, simulate=args.simulate, windowed=args.windowed or bool(args.screenshots),
+              compact=args.compact)
+    if args.calibrate:
+        app.cal_offered = True
+        app.start_calibration()
     app.run(screenshot_dir=args.screenshots)
 
 

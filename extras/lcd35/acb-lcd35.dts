@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Audio Capture Box: device-tree overlay for the 3.5" 480x320 GPIO screen
+ * ("3.5inch RPi Display" / Waveshare "3.5inch RPi LCD (A)" and its clones):
+ * ILI9486 display + XPT2046 (ADS7846-compatible) resistive touch.
+ *
+ * Uses the kernel's DRM "ili9486" driver (compatible "waveshare,rpi-lcd-35"),
+ * which also gives a framebuffer (/dev/fbN) that the recorder draws to.
+ * Based on the Raspberry Pi "piscreen" overlay (GPL-2.0) with touch settings
+ * from the lcd35-touchfix project (github.com/pranshuchaurasia/rpi-lcd35-touchfix).
+ *
+ * Pins (BCM): LCD on SPI0 CE0 (GPIO8), D/C GPIO24, RESET GPIO25;
+ *             touch on SPI0 CE1 (GPIO7), PENIRQ GPIO17.
+ *
+ * Build:   dtc -@ -I dts -O dtb -o /boot/firmware/overlays/acb-lcd35.dtbo acb-lcd35.dts
+ * Use:     dtparam=spi=on
+ *          dtoverlay=acb-lcd35[,rotation=180][,speed=16000000]
+ * (install-lcd35.sh does all of this.)
+ */
+/dts-v1/;
+/plugin/;
+
+/ {
+	compatible = "brcm,bcm2835";
+
+	fragment@0 {
+		target = <&spi0>;
+		__overlay__ {
+			status = "okay";
+		};
+	};
+
+	fragment@1 {
+		target = <&spidev0>;
+		__overlay__ {
+			status = "disabled";
+		};
+	};
+
+	fragment@2 {
+		target = <&spidev1>;
+		__overlay__ {
+			status = "disabled";
+		};
+	};
+
+	fragment@3 {
+		target = <&gpio>;
+		__overlay__ {
+			acb_lcd35_pins: acb_lcd35_pins {
+				brcm,pins = <17 25 24>;
+				brcm,function = <0 1 1>;	/* in, out, out */
+			};
+		};
+	};
+
+	fragment@4 {
+		target = <&spi0>;
+		__overlay__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			acb_lcd: acb-lcd@0 {
+				compatible = "waveshare,rpi-lcd-35";
+				reg = <0>;
+				pinctrl-names = "default";
+				pinctrl-0 = <&acb_lcd35_pins>;
+				spi-max-frequency = <16000000>;
+				rotation = <0>;
+				reset-gpios = <&gpio 25 0>;
+				dc-gpios = <&gpio 24 0>;
+			};
+
+			acb_ts: acb-ts@1 {
+				compatible = "ti,ads7846";
+				reg = <1>;
+				spi-max-frequency = <200000>;
+				interrupts = <17 2>;		/* falling edge */
+				interrupt-parent = <&gpio>;
+				pendown-gpio = <&gpio 17 1>;	/* active low */
+				/* Orientation and scale come from the recorder's own
+				 * touch calibration, so no axis flags here. */
+				ti,x-plate-ohms = /bits/ 16 <60>;
+				ti,pressure-max = /bits/ 16 <400>;
+				ti,settle-delay-usec = /bits/ 16 <150>;
+				ti,penirq-recheck-delay-usecs = /bits/ 16 <100>;
+				ti,debounce-max = /bits/ 16 <10>;
+				ti,debounce-tol = /bits/ 16 <40>;
+				ti,debounce-rep = /bits/ 16 <2>;
+			};
+		};
+	};
+
+	__overrides__ {
+		speed    = <&acb_lcd>, "spi-max-frequency:0";
+		rotation = <&acb_lcd>, "rotation:0";
+		ts_speed = <&acb_ts>, "spi-max-frequency:0";
+	};
+};

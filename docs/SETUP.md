@@ -70,7 +70,11 @@ boot settings if anything fails, so it can't leave the Pi stuck.
 
 ### 5b. Only if you use the 3.5" screen
 
+Works any time, including on a unit set up earlier:
+
 ```bash
+cd ~/Audio-Capture-Box
+git pull
 ./install-lcd35.sh
 sudo reboot
 ```

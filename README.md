@@ -99,7 +99,7 @@ On the first start the recorder asks you to touch 5 targets to line up the touch
 
 The same card works with both screens: the recorder uses whichever one is plugged in and
 switches between the 800×480 layout and the 480×320 one (the same screens, shrunk, with
-larger text). The 3.5" screen updates about 10 times a second, which is plenty for the meters.
+larger text). The 3.5" screen is slower (about 6–7 full-screen updates a second over SPI; only the parts that change are re-sent, so the meters move faster than that).
 To try the small layout on a computer: `python3 -m acb --simulate --windowed --compact`.
 
 ## Boot image instead of scrolling text

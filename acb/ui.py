@@ -249,6 +249,12 @@ class App:
     def tw(self, s, size, bold=False, mono=False):
         return self.font(size, bold, mono).size(s)[0]
 
+    def fit_size(self, s, size, maxw, bold=False, mono=False, smallest=9):
+        """Largest text size up to `size` at which `s` fits in maxw (for things that must not be cut, like addresses)."""
+        while size > smallest and self.tw(s, size, bold, mono) > maxw:
+            size -= 1
+        return size
+
     def fit(self, s, size, maxw, bold=False, mono=False):
         if self.tw(s, size, bold, mono) <= maxw:
             return s
@@ -1607,10 +1613,12 @@ class App:
             self.text(ln, (x, y), 14, C["soft"]); y += 20
         y += 6
         self.text("2. Open a web browser and go to:", (x, y), 14, C["soft"]); y += 26
-        self.text(url, (x, y), 18, C["link"], True, True, maxw=cw - 32); y += 30
+        us = self.fit_size(url, 18, cw - 32, True, True)
+        self.text(url, (x, y), us, C["link"], True, True); y += int(30 * BOOST)
         if ip_url:
             self.text("If that page won't load, use:", (x, y), 12, C["muted"], maxw=cw - 32); y += int(16 * BOOST)
-            self.text(ip_url, (x, y), 12, C["muted"], True, True, maxw=cw - 32); y += int(22 * BOOST)
+            self.text(ip_url, (x, y), self.fit_size(ip_url, 15, cw - 32, True, True), C["soft"], True, True)
+            y += int(24 * BOOST)
         for ln in self.wrap("3. Click a take to download its WAV files (one per track).", 14, cw - 32):
             self.text(ln, (x, y), 14, C["soft"]); y += 20
         x, y = b.x + 16, b.y + 14

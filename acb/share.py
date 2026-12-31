@@ -11,6 +11,7 @@ Routes:
   POST /empty-trash           delete everything in the trash for good
 """
 
+import contextlib
 import html
 import json
 import os
@@ -347,22 +348,24 @@ class _Handler(BaseHTTPRequestHandler):
         if length:
             self.rfile.read(min(length, 65536))
         ok_name = len(parts) == 2 and SAFE.match(parts[1]) and parts[1] not in (".", "..")
+        actions = {
+            "delete": (lambda: storage.move_to_trash(self.root, parts[1]), "/"),
+            "restore": (lambda: storage.restore_from_trash(self.root, parts[1]), "/trash"),
+            "purge": (lambda: storage.delete_forever(self.root, parts[1]), "/trash"),
+        }
+        if parts == ["empty-trash"]:
+            act = (lambda: storage.empty_trash(self.root), "/trash")
+        elif parts and parts[0] in actions and ok_name:
+            act = actions[parts[0]]
+        else:
+            return self.send_error(404, "Not found")
         try:
-            if parts and parts[0] == "delete" and ok_name:
-                storage.move_to_trash(self.root, parts[1])
-                return self._redirect("/")
-            if parts and parts[0] == "restore" and ok_name:
-                storage.restore_from_trash(self.root, parts[1])
-                return self._redirect("/trash")
-            if parts and parts[0] == "purge" and ok_name:
-                storage.delete_forever(self.root, parts[1])
-                return self._redirect("/trash")
-            if parts == ["empty-trash"]:
-                storage.empty_trash(self.root)
-                return self._redirect("/trash")
+            # On a USB drive, make it writable just for this (it's read-only the rest of the time).
+            with (self.writable() if self.writable else contextlib.nullcontext()):
+                act[0]()
         except OSError:
-            pass
-        self.send_error(404, "Not found")
+            return self.send_error(503, "The drive is busy. Try again in a moment.")
+        return self._redirect(act[1])
 
 
 class Share:
@@ -375,12 +378,13 @@ class Share:
     def running(self):
         return self.server is not None
 
-    def start(self, root, where="SD card", port=PORT):
-        """Return (ok, message)."""
+    def start(self, root, where="SD card", port=PORT, writable=None):
+        """Return (ok, message). writable: a context manager factory that makes the drive
+        writable around a change (for a USB drive kept read-only)."""
         if self.server and self.root == root:
             return True, ""
         self.stop()
-        handler = type("Handler", (_Handler,), {"root": root})
+        handler = type("Handler", (_Handler,), {"root": root, "writable": staticmethod(writable) if writable else None})
         try:
             self.server = ThreadingHTTPServer(("0.0.0.0", port), handler)
         except OSError as e:

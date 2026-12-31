@@ -17,6 +17,7 @@ def _run(cmd, timeout=8):
 
 
 def find_usb_drive(auto_mount=True):
+    # Not used by the app any more (see usbdrive.py, which keeps the drive read-only); kept for scripts.
     """Return the mount point of the first USB storage partition, or None.
 
     Raspberry Pi OS Lite doesn't mount USB drives on its own, so when we find an
@@ -49,13 +50,22 @@ def find_usb_drive(auto_mount=True):
     return None
 
 
-def recordings_dir(dest_root):
+def recordings_dir(dest_root, create=True):
+    """The recordings folder on a drive. A USB drive is read-only until we write to it, so
+    pass create=False just to look (the folder may not exist yet)."""
     path = os.path.join(dest_root, "recordings") if dest_root != SD_ROOT else SD_ROOT
-    os.makedirs(path, exist_ok=True)
+    if create:
+        os.makedirs(path, exist_ok=True)
     return path
 
 
 def free_bytes(path):
+    """Free space on the drive holding path (which needn't exist yet)."""
+    while path and not os.path.exists(path):
+        parent = os.path.dirname(path)
+        if parent == path:
+            break
+        path = parent
     try:
         return shutil.disk_usage(path).free
     except OSError:
@@ -220,3 +230,70 @@ def fs_type(path):
 
 def take_size(take_dir):
     return dir_size(take_dir)
+
+
+# ---------------------------------------------------------------- other devices' recordings
+# A thumb drive that's been in a mixer has its recordings: often a folder per song with one
+# WAV per channel (Soundcraft Ui, Allen & Heath Qu/SQ), or a stereo WAV or MP3 per song.
+
+AUDIO_EXT = (".wav", ".mp3", ".flac", ".aif", ".aiff", ".ogg")
+SKIP_DIRS = {"recordings", "recordings-trash", "system volume information", "$recycle.bin", "lost+found"}
+
+
+def _audio_info(path):
+    import soundfile
+    try:
+        i = soundfile.info(path)
+        return i.frames / float(i.samplerate or 1), i.samplerate, i.channels, i.subtype
+    except Exception:
+        return None
+
+
+def list_other_recordings(usb_root, max_depth=5, max_files=3000):
+    """Recordings made by other devices on a USB drive, newest first. Read-only.
+
+    A folder whose audio files all run the same length is one multitrack recording; otherwise
+    each file is a recording of its own. Each item looks like a take: dir, files, name,
+    duration, rate, bits, channels, created, plus key (unique) and external=True."""
+    items = []
+    if not usb_root or not os.path.isdir(usb_root):
+        return items
+    seen = 0
+    base_depth = usb_root.rstrip("/").count("/")
+    for d, dirs, files in os.walk(usb_root):
+        dirs[:] = sorted(x for x in dirs if not x.startswith(".") and x.lower() not in SKIP_DIRS)
+        if d.count("/") - base_depth >= max_depth:
+            dirs[:] = []
+        audio = sorted(f for f in files if f.lower().endswith(AUDIO_EXT) and not f.startswith("."))
+        if not audio:
+            continue
+        seen += len(audio)
+        if seen > max_files:
+            break
+        info = {f: _audio_info(os.path.join(d, f)) for f in audio}
+        audio = [f for f in audio if info[f] and info[f][0] > 0]
+        if not audio:
+            continue
+        lens = [info[f][0] for f in audio]
+        rel = os.path.relpath(d, usb_root)
+        rel = "" if rel == "." else rel
+        def bits(sub):
+            return {"PCM_16": 16, "PCM_24": 24, "PCM_32": 32, "FLOAT": 32, "DOUBLE": 32}.get(sub, 16)
+        if len(audio) > 1 and max(lens) - min(lens) <= max(1.0, 0.01 * max(lens)):
+            groups = [(rel or os.path.basename(usb_root.rstrip("/")) or "USB drive", audio)]
+        else:
+            groups = [(os.path.join(rel, f) if rel else f, [f]) for f in audio]
+        for name, fl in groups:
+            first = info[fl[0]]
+            try:
+                mtime = max(os.path.getmtime(os.path.join(d, f)) for f in fl)
+            except OSError:
+                mtime = 0
+            items.append({
+                "dir": d, "files": fl, "name": name, "key": os.path.join(d, fl[0]) if len(fl) == 1 else d,
+                "duration": max(info[f][0] for f in fl), "rate": first[1], "bits": bits(first[3]),
+                "channels": sum(info[f][2] for f in fl), "external": True, "mtime": mtime,
+                "created": time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime)) if mtime else "",
+            })
+    items.sort(key=lambda t: t["mtime"], reverse=True)
+    return items

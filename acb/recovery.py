@@ -120,3 +120,20 @@ def recover_all(rec_dir):
         except Exception:
             pass
     return out
+
+
+def pending(rec_dir):
+    """True if some take in the folder was cut off and needs recover_all (read-only check)."""
+    try:
+        names = os.listdir(rec_dir)
+    except OSError:
+        return False
+    for n in names:
+        try:
+            with open(os.path.join(rec_dir, n, "take.json")) as f:
+                meta = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if meta.get("status") == "recording" and meta.get("session") != SESSION:
+            return True
+    return False

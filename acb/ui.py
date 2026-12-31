@@ -16,6 +16,7 @@ from . import __version__, daw, devices, fbdisplay, recovery, storage
 from .engine import BYTES_PER_SAMPLE, Engine, Player, build_overview, group_tracks, load_overview, track_durations
 from .settings import Settings
 from .share import PORT, Share
+from .usbdrive import SimUsbDrive, UsbDrive
 
 # Screen layout size. The 4.3" screen shows it 1:1. On the 3.5" 480x320 screen the same
 # screens are laid out at 720x480 (same 3:2 shape) with larger text, then shrunk by 2/3.
@@ -62,6 +63,17 @@ def to_meter(peak):
     if peak <= 1e-6:
         return 0.0
     return clamp((20 * math.log10(peak) + 60) / 60.0, 0.0, 1.0)
+
+
+def tkey(t):
+    """What identifies a take (or another device's recording) for playback."""
+    return t.get("key") or t["dir"]
+
+
+def overview_cache(t):
+    """Overviews of recordings on a USB drive go on the SD card, so the drive isn't written to."""
+    import hashlib
+    return os.path.expanduser("~/.cache/audio-capture-box/overviews/" + hashlib.sha1(tkey(t).encode()).hexdigest()[:16])
 
 
 def hms(sec):
@@ -175,6 +187,14 @@ class App:
         self.last_hotplug = 0
 
         self.usb_root = None
+        # The USB drive stays read-only (safe to unplug) except while we write to it.
+        # --simulate: set ACB_SIM_USB to a folder to stand in for a drive.
+        sim_usb = os.environ.get("ACB_SIM_USB")
+        self.drive = (SimUsbDrive(sim_usb) if sim_usb else None) if simulate else UsbDrive()
+        self.usb_state = "none"          # "none", "safe" or "writing"
+        self.preparing = False           # getting the USB drive ready to record
+        self.other_items = []            # other devices' recordings on the USB drive
+        self.other_scan = ""             # "" or a status line while looking
         self.free = {"sd": 0, "usb": 0}
         self.trash = {"sd": 0, "usb": 0}
         self.last_disk = 0
@@ -416,22 +436,46 @@ class App:
     def dest_name(self, d=None):
         return "USB drive" if (d or self.dest()) == "usb" else "SD card"
 
-    def rec_dir(self, d=None):
+    def rec_dir(self, d=None, create=False):
+        """The recordings folder. On the USB drive it's only created when we write (create=True,
+        with the drive made writable first)."""
         d = d or self.dest()
         if d == "usb" and self.usb_root:
-            return storage.recordings_dir(self.usb_root)
+            return storage.recordings_dir(self.usb_root, create=create)
         return storage.recordings_dir(storage.SD_ROOT)
+
+    def on_usb(self, path):
+        return bool(self.usb_root and path and os.path.abspath(path).startswith(os.path.abspath(self.usb_root) + os.sep))
+
+    def usb_write(self, fn, done=None, busy_msg="The USB drive is busy. Try again in a moment."):
+        """Run fn in the background with the USB drive writable, then make it read-only again."""
+        drive = self.drive
+
+        def work():
+            with drive.writable():
+                return fn()
+
+        def finish(res):
+            if isinstance(res, Exception):
+                self.toast(busy_msg if isinstance(res, OSError) else f"Couldn't do that: {res}"[:90], 6)
+            self.usb_state = drive.state if drive else "none"
+            if done:
+                done(res)
+        self.usb_state = "writing"
+        self.bg(work, finish)
 
     def refresh_disk(self, sync=False):
         recording, rec_dest, rec_bps = self.engine.recording, self.rec_dest, self.rec_bps
         reserve = self.S["reserve_gb"] * 1e9
         checked = self.recovery_checked
 
+        drive = self.drive
+
         def work():
-            usb = None if self.simulate else storage.find_usb_drive()
+            usb = drive.poll() if drive else None
             dirs = {"sd": storage.recordings_dir(storage.SD_ROOT)}
             if usb:
-                dirs["usb"] = storage.recordings_dir(usb)
+                dirs["usb"] = storage.recordings_dir(usb, create=False)
             purged = 0
             # While recording, clear the oldest takes out of the Trash if the drive
             # gets within ~2 minutes of the safety buffer.
@@ -443,20 +487,33 @@ class App:
                     purged += 1
             # Fix up takes cut off by a power cut (once per folder; never the take being recorded).
             recovered = []
-            for v in dirs.values():
-                if v not in checked:
+            for k, v in dirs.items():
+                if v in checked:
+                    continue
+                if k == "usb" and recovery.pending(v):
+                    try:
+                        with drive.writable():          # repairs write, so briefly read-write
+                            recovered += recovery.recover_all(v)
+                    except OSError:
+                        continue                         # busy: try again next time
+                elif k != "usb":
                     recovered += recovery.recover_all(v)
-                    checked.add(v)
+                checked.add(v)
             free = {k: storage.free_bytes(v) for k, v in dirs.items()}
             trash = {k: storage.trash_bytes(v) for k, v in dirs.items()}
-            return usb, free, trash, purged, recovered
+            return usb, free, trash, purged, recovered, (drive.state if drive else "none")
 
         def done(res):
             self.disk_busy = False
             if isinstance(res, Exception):
                 return
-            usb, free, trash, purged, recovered = res
+            usb, free, trash, purged, recovered, state = res
+            if usb != self.usb_root:
+                self.other_items = []
+                if self.screen == "takes":
+                    self.reload_takes()
             self.usb_root = usb
+            self.usb_state = state
             self.free = {"sd": free.get("sd", 0), "usb": free.get("usb", 0)}
             self.trash = {"sd": trash.get("sd", 0), "usb": trash.get("usb", 0)}
             if recovered:
@@ -548,7 +605,7 @@ class App:
 
     # ------------------------------------------------------------------ recording
     def start_recording(self):
-        if self.engine.recording or not self.ifaces:
+        if self.engine.recording or not self.ifaces or self.preparing:
             return
         if self.armed_channels() == 0:
             self.toast("Arm at least one channel first.")
@@ -557,9 +614,38 @@ class App:
             self.toast("Not enough free space on the " + self.dest_name() + ".")
             return
         d = self.dest()
-        rec_dir = self.rec_dir(d)
-        num = storage.next_take_number(rec_dir)
-        take_dir = storage.new_take_dir(rec_dir, num)
+        if d != "usb":
+            return self.begin_recording(d)
+        # The USB drive is read-only until now: make it writable first (takes a moment).
+        if self.player.playing and self.on_usb(self.playing_dir):
+            self.player.stop()               # an open file would keep the drive busy
+            self.playing_dir = None
+        self.preparing = True
+        self.toast("Getting the USB drive ready…", 10)
+        drive = self.drive
+
+        def done(res):
+            self.preparing = False
+            self.usb_state = drive.state
+            if isinstance(res, Exception):
+                self.toast(f"Couldn't record to the USB drive: {res}"[:110], 6)
+                return
+            self.usb_root = res
+            self.toast_until = 0
+            if not self.begin_recording("usb"):
+                drive.release()
+                self.usb_state = drive.state
+        self.bg(drive.acquire, done)
+
+    def begin_recording(self, d):
+        """Start writing a take to d ("sd", or "usb" once it's writable). True if it started."""
+        try:
+            rec_dir = self.rec_dir(d, create=True)
+            num = storage.next_take_number(rec_dir)
+            take_dir = storage.new_take_dir(rec_dir, num)
+        except OSError as e:
+            self.toast(f"Couldn't start recording: {e}"[:90], 6)
+            return False
         tracks = []
         for g in self.groups():
             for s in g["strips"]:
@@ -582,12 +668,14 @@ class App:
             self.engine.start_recording(take_dir, tracks, self.S["bits"], meta, fat32=fat32)
         except Exception as e:
             self.toast(f"Couldn't start recording: {e}"[:90], 6)
-            return
+            return False
         self.player.stop()
+        self.playing_dir = None
         self.rec_bps = self.bytes_per_sec()
         self.rec_dest = d
         self.last_disk = time.monotonic()
         self.low_warned = False
+        return True
 
     def ask_stop(self):
         """The Stop button asks first, in case it was pressed by accident. Recording carries on meanwhile."""
@@ -680,12 +768,35 @@ class App:
     def stop_recording(self, reason=None):
         if self.confirm and self.confirm.get("stop"):
             self.confirm = None          # stopped some other way while the box was open
+        was_usb = self.rec_dest == "usb" and self.engine.recording
         meta = self.engine.stop_recording()
         if meta:
-            daw.write_sessions(meta["dir"], meta)
-        self.refresh_disk()
-        if meta:
-            self.toast(reason or f"Saved {meta.get('name', 'take')} ({hms(meta.get('duration', 0))}) to the {meta.get('dest', 'drive')}")
+            try:
+                daw.write_sessions(meta["dir"], meta)
+            except OSError:
+                pass                 # e.g. the USB drive was pulled out
+        msg = reason or (f"Saved {meta.get('name', 'take')} ({hms(meta.get('duration', 0))}) "
+                         f"to the {meta.get('dest', 'drive')}." if meta else "")
+        if not was_usb:
+            self.refresh_disk()
+            if msg:
+                self.toast(msg)
+            return
+        # Flush everything to the USB drive and make it read-only again before saying it's safe.
+        self.toast((msg + " " if msg else "") + "Finishing up on the USB drive, don't unplug it yet…", 10)
+        drive = self.drive
+
+        def done(res):
+            self.usb_state = drive.state
+            if drive.state == "none":
+                tail = ""                    # it's already been pulled out
+            elif res is True:
+                tail = "You can unplug the USB drive now."
+            else:
+                tail = "Still finishing on the USB drive. Wait a moment before unplugging it."
+            self.toast(" ".join(x for x in (msg, tail) if x), 6)
+            self.refresh_disk()
+        self.bg(drive.release, done)
 
     def clock_master(self):
         if not self.ifaces:
@@ -819,7 +930,8 @@ class App:
         elif screen == "wifi":
             self.scan_wifi()
         elif screen == "share" and self.wifi_ssid:
-            ok, msg = self.share.start(self.rec_dir(), self.dest_name())
+            ok, msg = self.share.start(self.rec_dir(), self.dest_name(),
+                                       writable=self.drive.writable if self.dest() == "usb" and self.drive else None)
             if not ok:
                 self.toast(msg, 6)
 
@@ -1156,7 +1268,8 @@ class App:
                         sub=f"{self.available('sd') / 1e9:.1f} GB free")
         usb_ok = self.usb_root is not None
         self.opt_button((lx + hw + 6, 216, hw, 46), "USB drive", d == "usb", lambda: self.S.__setitem__("dest", "usb"),
-                        sub=f"{self.available('usb') / 1e9:.1f} GB free" if usb_ok else "Not connected", enabled=usb_ok)
+                        sub=(f"{self.available('usb') / 1e9:.1f} GB free" + (" · writing" if self.usb_state == "writing" else ""))
+                        if usb_ok else "Not connected", enabled=usb_ok)
         if self.resistive_touch():
             self.label("Touchscreen", (lx, 274))
             self.opt_button((lx, 292, hw, 44), "Calibrate touch", False, self.start_calibration)
@@ -1221,7 +1334,7 @@ class App:
         return opts
 
     def play_take(self, t, start=0.0):
-        if self.playing_dir == t["dir"]:
+        if self.playing_dir == tkey(t):
             self.player.stop()
             self.playing_dir = None
             return
@@ -1240,41 +1353,70 @@ class App:
             self.toast(err[:120], 6)
             self.playing_dir = None
         else:
-            self.playing_dir = t["dir"]
+            self.playing_dir = tkey(t)
 
     # ---------- takes: list, delete, trash
     def reload_takes(self):
         rd = self.rec_dir()
         self.takes = storage.list_takes(rd)
         self.trash_items = storage.list_trash(rd)
+        root = self.usb_root
+        if not root:
+            self.other_items, self.other_scan = [], ""
+            return
+        self.other_scan = "Looking for other recordings on the USB drive…"
+
+        def done(res):
+            if root != self.usb_root:
+                return
+            self.other_items = [] if isinstance(res, Exception) else res
+            self.other_scan = ""
+        self.bg(lambda: storage.list_other_recordings(root), done)
 
     def ask(self, title, text, ok, fn):
         self.confirm = {"title": title, "text": text, "ok": ok, "fn": fn}
 
     def delete_take(self, t, then=None):
         def do():
-            if self.playing_dir == t["dir"]:
+            if self.playing_dir == tkey(t) or self.on_usb(self.playing_dir):
                 self.player.stop()
                 self.playing_dir = None
             name = t.get("name", "Take")
-            if storage.move_to_trash(os.path.dirname(t["dir"]), os.path.basename(t["dir"])):
-                self.toast(f"{name} moved to the Trash. It's cleared automatically when space is needed.", 5)
+
+            def move():
+                return storage.move_to_trash(os.path.dirname(t["dir"]), os.path.basename(t["dir"]))
+
+            def after(ok):
+                if ok is True:
+                    self.toast(f"{name} moved to the Trash. It's cleared automatically when space is needed.", 5)
+                elif not isinstance(ok, Exception):
+                    self.toast(f"Couldn't delete {name}.")
+                self.reload_takes()
+                self.refresh_disk()
+                if then:
+                    then()
+            if self.on_usb(t["dir"]):
+                self.usb_write(move, after)
             else:
-                self.toast(f"Couldn't delete {name}.")
-            self.reload_takes()
-            self.refresh_disk()
-            if then:
-                then()
+                after(move())
         n = len(group_tracks(t.get("files", [])))
         self.ask(f"Delete {t.get('name', 'this take')}?",
                  f"Its {n} track{'s' if n != 1 else ''} will be moved to the Trash.", "Delete", do)
 
     def empty_trash(self):
         def do():
-            storage.empty_trash(self.rec_dir())
-            self.reload_takes()
-            self.refresh_disk()
-            self.toast("Trash emptied.")
+            rd = self.rec_dir()
+
+            def after(res=None):
+                self.reload_takes()
+                self.refresh_disk()
+                if not isinstance(res, Exception):
+                    self.toast("Trash emptied.")
+            if self.on_usb(rd):
+                self.usb_write(lambda: storage.empty_trash(rd), after)
+            else:
+                storage.empty_trash(rd)
+                after()
         gb = sum(s for _, _, s in self.trash_items) / 1e9
         self.ask("Empty the Trash?",
                  f"{len(self.trash_items)} deleted take{'s' if len(self.trash_items) != 1 else ''} ({gb:.1f} GB) "
@@ -1336,38 +1478,54 @@ class App:
             eb = self.button((W - 12 - 120, 126, 120, 30), "Empty Trash", self.empty_trash, size=12, radius=8)
             self.text(f"Trash: {len(self.trash_items)} · {gb:.1f} GB", (eb.x - 10, eb.centery), 12, C["muted"], anchor="midright")
         area = pygame.Rect(12, 162, W - 24, H - 174)
-        if not self.takes:
+        rows = [("take", t) for t in self.takes]
+        if self.other_items or self.other_scan:
+            rows.append(("head", self.other_scan or "Recorded by other devices on the USB drive"))
+            rows += [("ext", t) for t in self.other_items]
+        if not rows:
             self.text("No takes yet. Press REC to make one.", (W // 2, 220), 14, C["muted"], anchor="center")
             return
-        rowh = 72
-        total = len(self.takes) * (rowh + 8)
+        rowh, headh = 72, 30
+        total = sum((headh if k == "head" else rowh + 8) for k, _ in rows)
         maxs = max(0, total - area.h)
         self.scroll["takes"] = clamp(self.scroll["takes"], 0, maxs)
         self.scroll_regions.append(("takes", area, "y", maxs))
         self.surf.set_clip(area)
         y = area.y - self.scroll["takes"]
-        for t in self.takes:
+        for kind, t in rows:
+            if kind == "head":
+                if y + headh >= area.y and y <= area.bottom:
+                    self.label(t, (area.x, y + 10))
+                y += headh
+                continue
             if y + rowh >= area.y and y <= area.bottom:
+                ext = kind == "ext"
                 r = pygame.Rect(area.x, y, area.w, rowh)
                 self.rrect(r, C["card"], 12)
                 self.hit(r.clip(area), lambda tt=t: self.open_take(tt))
-                playing = self.playing_dir == t["dir"]
+                playing = self.playing_dir == tkey(t)
                 dur = float(t.get("duration", 0))
-                self.text(t.get("name", "Take"), (r.x + 14, r.y + 10), 15, bold=True)
+                name = t.get("name", "Take")
+                self.text(name, (r.x + 14, r.y + 10), 15, bold=True, maxw=r.w - 300)
                 pos = f"{hms(self.player.position())} / {hms(dur)}" if playing else hms(dur)
-                self.text(pos, (r.x + 24 + self.tw(t.get("name", "Take"), 15, True), r.y + 12), 13, C["soft"], mono=True)
+                self.text(pos, (r.x + 24 + min(self.tw(name, 15, True), r.w - 300), r.y + 12), 13, C["soft"], mono=True)
                 ntr = len(group_tracks(t.get("files", [])))
-                meta = (f"{t.get('channels', '?')} ch · {rate_label(int(t.get('rate', 48000)))} / {bit_label(int(t.get('bits', 24)))}"
-                        f" · {ntr} tracks · {str(t.get('created', ''))[:16]}")
+                if ext:
+                    meta = (f"{ntr} file{'s' if ntr != 1 else ''} · {t.get('channels', '?')} ch · "
+                            f"{rate_label(int(t.get('rate', 48000)))} · {str(t.get('created', ''))[:16]}")
+                else:
+                    meta = (f"{t.get('channels', '?')} ch · {rate_label(int(t.get('rate', 48000)))} / {bit_label(int(t.get('bits', 24)))}"
+                            f" · {ntr} tracks · {str(t.get('created', ''))[:16]}")
                 self.text(meta, (r.x + 14, r.y + 34), 12, C["muted"], maxw=r.w - 170)
                 bar = pygame.Rect(r.x + 14, r.y + 56, r.w - 170, 4)
                 self.rrect(bar, C["btnb"], 2)
                 if playing and dur > 0:
                     self.rrect((bar.x, bar.y, int(bar.w * min(1, self.player.position() / dur)), 4), C["blue"], 2)
-                db = pygame.Rect(r.right - 120, r.centery - 24, 48, 48)
-                self.rrect(db, C["btn"], 24, C["btnb"])
-                self.icon_trash(db.centerx, db.centery, C["rectext"])
-                self.hit(db.clip(area), lambda tt=t: self.delete_take(tt))
+                if not ext:
+                    db = pygame.Rect(r.right - 120, r.centery - 24, 48, 48)
+                    self.rrect(db, C["btn"], 24, C["btnb"])
+                    self.icon_trash(db.centerx, db.centery, C["rectext"])
+                    self.hit(db.clip(area), lambda tt=t: self.delete_take(tt))
                 c = (r.right - 38, r.centery)
                 pygame.draw.circle(self.surf, C["blue"], c, 24)
                 if playing:
@@ -1380,25 +1538,27 @@ class App:
 
     # ---------- take screen: overview of every track, scrubbing, full-length check
     def open_take(self, t):
-        if self.playing_dir and self.playing_dir != t["dir"]:
+        if self.playing_dir and self.playing_dir != tkey(t):
             self.player.stop()
             self.playing_dir = None
         self.cur_take = t
-        self.take_pos = self.player.position() if self.playing_dir == t["dir"] else 0.0
+        self.take_pos = self.player.position() if self.playing_dir == tkey(t) else 0.0
         groups = group_tracks(t.get("files", []))
         ov = {"dir": t["dir"], "groups": groups, "state": "Loading…", "lanes": None, "surface": None,
               "durations": None, "check": "", "check_ok": True, "progress": 0.0}
         self.ov = ov
         self.screen = "take"
 
+        cache = overview_cache(t) if (t.get("external") or self.on_usb(t["dir"])) else None
+
         def work():
             durs = track_durations(t["dir"], groups)
-            have = load_overview(t["dir"], [b for b, _ in groups])
+            have = load_overview(t["dir"], [b for b, _ in groups], cache=cache)
             missing = [g for g in groups if g[0] not in have]
             if missing:
                 ov["state"] = "Building overview…"
-                build_overview(t["dir"], missing, progress=lambda f: ov.__setitem__("progress", f))
-                have = load_overview(t["dir"], [b for b, _ in groups])
+                build_overview(t["dir"], missing, progress=lambda f: ov.__setitem__("progress", f), cache=cache)
+                have = load_overview(t["dir"], [b for b, _ in groups], cache=cache)
             return durs, have
 
         def done(res):
@@ -1421,6 +1581,9 @@ class App:
                 ov["check"] = f"All {len(durs)} tracks recorded the full {hms(longest)}."
             if t.get("status") == "recovered":
                 ov["check"] = "Recovered after a power cut. " + ov["check"]
+            if t.get("external"):
+                ov["check"] = f"Recorded by another device · {len(durs)} file{'s' if len(durs) != 1 else ''}, {hms(longest)}."
+                ov["check_ok"] = True
             ov["state"] = ""
         self.bg(work, done)
 
@@ -1438,19 +1601,19 @@ class App:
         return float(self.cur_take.get("duration", 0)) if self.cur_take else 0.0
 
     def take_now(self):
-        if self.cur_take and self.playing_dir == self.cur_take["dir"]:
+        if self.cur_take and self.playing_dir == tkey(self.cur_take):
             return self.player.position()
         return self.take_pos
 
     def take_seek(self, secs):
         secs = clamp(secs, 0.0, self.take_duration())
         self.take_pos = secs
-        if self.cur_take and self.playing_dir == self.cur_take["dir"]:
+        if self.cur_take and self.playing_dir == tkey(self.cur_take):
             self.player.seek(secs)
 
     def take_toggle(self):
         t = self.cur_take
-        if self.playing_dir == t["dir"]:
+        if self.playing_dir == tkey(t):
             self.take_pos = self.player.position()
             self.player.stop()
             self.playing_dir = None
@@ -1494,12 +1657,13 @@ class App:
         t, ov = self.cur_take, self.ov
         pygame.draw.rect(self.surf, C["sheet"], (0, 0, W, H))
         self.header(t.get("name", "Take"), back=lambda: self.go("takes"))
-        dw = 24 + 20 + 8 + self.tw("Delete", 14, True)
-        dr = pygame.Rect(W - 12 - dw, 6, dw, 44)
-        self.rrect(dr, C["recbg"], 10, C["recb"])
-        self.icon_trash(dr.x + 22, dr.centery, C["rectext"])
-        self.text("Delete", (dr.x + 38, dr.centery), 14, C["rectext"], True, anchor="midleft")
-        self.hit(dr, lambda: self.delete_take(t, then=lambda: self.go("takes")))
+        if not t.get("external"):         # other devices' recordings are left alone
+            dw = 24 + 20 + 8 + self.tw("Delete", 14, True)
+            dr = pygame.Rect(W - 12 - dw, 6, dw, 44)
+            self.rrect(dr, C["recbg"], 10, C["recb"])
+            self.icon_trash(dr.x + 22, dr.centery, C["rectext"])
+            self.text("Delete", (dr.x + 38, dr.centery), 14, C["rectext"], True, anchor="midleft")
+            self.hit(dr, lambda: self.delete_take(t, then=lambda: self.go("takes")))
         dur = self.take_duration()
         info = (f"{str(t.get('created', ''))[:16]} · {rate_label(int(t.get('rate', 48000)))} / "
                 f"{bit_label(int(t.get('bits', 24)))} · {len(ov['groups'])} tracks · {hms(dur)}")
@@ -1557,7 +1721,7 @@ class App:
         # transport
         pygame.draw.rect(self.surf, C["dark"], (0, 404, W, 76))
         pygame.draw.line(self.surf, C["line"], (0, 404), (W, 404))
-        playing = self.playing_dir == t["dir"]
+        playing = self.playing_dir == tkey(t)
         ready = not ov["state"]
         x = 12
         mn = "1m" if BOOST > 1 else "1 min"       # short form fits the small screen
@@ -1593,7 +1757,8 @@ class App:
                         fill=C["bluebg"], border=C["blue"])
             return
         if not self.share.running:
-            ok, msg = self.share.start(self.rec_dir(), self.dest_name())
+            ok, msg = self.share.start(self.rec_dir(), self.dest_name(),
+                                       writable=self.drive.writable if self.dest() == "usb" and self.drive else None)
             if not ok:
                 self.toast(msg, 6)
         on = int(now * 2) % 2 == 0

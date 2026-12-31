@@ -13,6 +13,11 @@ Built for a Pi 4 with the Waveshare 4.3" DSI touchscreen (800×480), but any
 - Arm or disarm each channel; tap the box above a pair to join it as one stereo track
 - 44.1 / 48 / 96 kHz, 16 / 24-bit or 32-bit float
 - Records to the SD card or a USB thumb drive, with time remaining calculated from free space
+- **Thumb drives are always safe to unplug** (except while recording to one): the drive is
+  kept read-only and only made writable while the recorder writes to it, so you can pull it
+  out, record on a mixer, and plug it back in without anything getting corrupted
+- Plays what other devices recorded on the thumb drive too (a mixer's multitrack folder of
+  WAVs, or stereo WAV/MP3/FLAC files), listed under the takes
 - Plays back takes through the headphone jack or an interface's outputs
 - Tap a take to see an overview of every track across the whole recording, check that every
   track recorded the full length, and scrub anywhere (drag, or ±10 s / ±1 min)
@@ -69,6 +74,19 @@ Each take is a folder with one WAV per track plus a `take.json` with its setting
 take was cut off by a power cut and repaired on the next start.
 
 On a USB drive the same folders go in `recordings/` at the top of the drive.
+
+### Unplugging a USB drive
+
+The recorder keeps a USB drive read-only, so it can be unplugged at any time, except
+while a recording is going to it. When you stop a recording on the USB drive, the screen
+says "Finishing up on the USB drive, don't unplug it yet…" for a second or two, then "You
+can unplug the USB drive now." Deleting a take on the drive does the same, briefly.
+
+So one thumb drive can go back and forth: record on the box, pull it out, record on a
+mixer that records to USB, plug it back in. The box lists what the mixer recorded under
+**Takes → Recorded by other devices on the USB drive** and plays it (a folder of WAVs
+whose files all run the same length counts as one multitrack recording). It never
+changes or deletes those files. FAT32 and exFAT drives work, which is what mixers use.
 Files that could pass 4 GB (very long, high-resolution sets) are written as RF64,
 which most DAWs open like normal WAVs.
 
@@ -160,6 +178,8 @@ python3 -m acb --simulate --windowed --compact     # the 3.5" screen's layout
   is saved and written to each take, and syncing is planned for the next version.
   A single interface is unaffected.
 - Playing a take through an interface needs the interface to support the take's sample rate.
+- Other devices' recordings: a mixer that splits one long many-channel recording into
+  several files (Behringer X-Live does this every few minutes) shows each file separately.
 
 ## License
 

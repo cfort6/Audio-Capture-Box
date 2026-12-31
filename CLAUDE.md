@@ -38,7 +38,8 @@ acb/engine.py     audio in (one stream per interface), writer threads, playback,
 acb/recovery.py   repairs takes cut off by a power cut (runs at startup)
 acb/daw.py        DAW session files written next to each take (Reaper .rpp)
 acb/devices.py    finds ALSA interfaces, short names (abbrev), stereo hints
-acb/storage.py    SD/USB drive paths, takes, trash, free space
+acb/storage.py    SD/USB drive paths, takes, trash, free space, other devices' recordings
+acb/usbdrive.py   keeps the USB drive read-only except while writing (safe to unplug)
 acb/share.py      download web page on port 8080 (+ zip, delete, trash)
 acb/wifi.py       nmcli wrappers
 acb/fbdisplay.py  picks the screen, draws to its framebuffer, reads touch (evdev) + calibration
@@ -70,6 +71,10 @@ docs/SETUP.md     setup and cloning guide (docs/setup-guide.html is the same as 
 - RF64 is used when a file could pass 4 GB; on FAT32 tracks split into `_partN.wav` files.
 - Track files: `<IFACE>_<NN>.wav` (mono) or `<IFACE>_<NN>-<MM>.wav` (stereo pair).
 - Writes that matter (take.json, settings) go to a temp file then `os.replace`.
+- The USB drive is mounted read-only. Anything that writes to it (recording, trash, recovery,
+  the web page's deletes) goes through `UsbDrive.writable()`; it goes back to read-only after.
+  Never write to the drive otherwise (overview caches for USB takes go on the SD card).
+  Test with `ACB_SIM_USB=/some/folder --simulate` as a non-root user: read-only removes write permission.
 - The UI must never block: slow work goes through `App.bg()`, results return via `ui_q`.
 - Keep CPU low on the Pi (no needless redraws or per-frame disk work).
 

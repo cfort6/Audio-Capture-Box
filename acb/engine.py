@@ -44,7 +44,7 @@ BACKLOG_SHARE = 0.25                # share of free memory audio may use while w
 BACKLOG_MIN = 32 * 1024 * 1024
 BACKLOG_MAX = 512 * 1024 * 1024
 OVERVIEW_DIR = "overview"
-PART_RE = re.compile(r"^(.*?)(?:_part(\d+))?\.wav$", re.I)
+PART_RE = re.compile(r"^(.*?)(?:_part(\d+))?\.(?:wav|mp3|flac|aiff?|ogg)$", re.I)   # other devices' files too
 SESSION = uuid.uuid4().hex          # this run of the program (see recovery.py)
 SFC_UPDATE_HEADER_NOW = 0x1060
 
@@ -413,21 +413,29 @@ class Engine:
 
 # ---------------------------------------------------------------- overview (for scrubbing)
 
-def load_overview(take_dir, bases):
-    """{base: np.uint8 array, one value per second} for tracks whose overview exists."""
+def load_overview(take_dir, bases, cache=None):
+    """{base: np.uint8 array, one value per second} for tracks whose overview exists,
+    in the take's own overview folder or else in cache (a folder on the SD card)."""
     out = {}
     for b in bases:
-        try:
-            with open(os.path.join(take_dir, OVERVIEW_DIR, b + ".peaks"), "rb") as f:
-                out[b] = np.frombuffer(f.read(), dtype=np.uint8)
-        except OSError:
-            pass
+        for d in (os.path.join(take_dir, OVERVIEW_DIR), cache):
+            if not d:
+                continue
+            try:
+                with open(os.path.join(d, b + ".peaks"), "rb") as f:
+                    out[b] = np.frombuffer(f.read(), dtype=np.uint8)
+                break
+            except OSError:
+                pass
     return out
 
 
-def build_overview(take_dir, groups, progress=None):
-    """Make missing overviews by reading the WAVs (for takes recorded before overviews existed)."""
-    os.makedirs(os.path.join(take_dir, OVERVIEW_DIR), exist_ok=True)
+def build_overview(take_dir, groups, progress=None, cache=None):
+    """Make missing overviews by reading the audio files (for takes recorded before overviews
+    existed, or other devices' recordings). With cache, they're written there instead of next
+    to the audio, so a read-only USB drive is never written to."""
+    out_dir = cache or os.path.join(take_dir, OVERVIEW_DIR)
+    os.makedirs(out_dir, exist_ok=True)
     total = sum(soundfile.info(os.path.join(take_dir, p)).frames for _, parts in groups for p in parts) or 1
     done = 0
     for base, parts in groups:
@@ -440,7 +448,7 @@ def build_overview(take_dir, groups, progress=None):
                 done += len(blk)
                 if progress:
                     progress(done / total)
-        with open(os.path.join(take_dir, OVERVIEW_DIR, base + ".peaks"), "wb") as f:
+        with open(os.path.join(out_dir, base + ".peaks"), "wb") as f:
             f.write(bytes(vals))
 
 
@@ -562,7 +570,12 @@ class Player:
                     alive = True
                 if n == 0:
                     continue
-                if d.shape[1] >= 2:
+                if d.shape[1] > 2:
+                    # a many-channel file from a mixer: sum every channel to the middle
+                    m = d.sum(axis=1) * (gain * 0.8 / np.sqrt(d.shape[1]))
+                    outdata[:n, 0] += m
+                    outdata[:n, 1] += m
+                elif d.shape[1] == 2:
                     outdata[:n, 0] += d[:, 0] * gain
                     outdata[:n, 1] += d[:, 1] * gain
                 else:

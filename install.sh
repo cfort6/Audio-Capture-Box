@@ -15,7 +15,7 @@ fi
 echo "==> Installing packages"
 sudo apt-get update
 sudo apt-get install -y python3-pygame python3-numpy python3-soundfile python3-evdev libportaudio2 libsndfile1 \
-  fonts-dejavu-core udisks2 network-manager alsa-utils
+  fonts-dejavu-core udisks2 network-manager alsa-utils exfatprogs dosfstools
 if ! sudo apt-get install -y python3-sounddevice; then
   echo "==> python3-sounddevice not in apt, installing with pip"
   sudo apt-get install -y python3-pip python3-cffi

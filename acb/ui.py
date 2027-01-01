@@ -319,6 +319,24 @@ class App:
                            (r.left + radius, r.bottom - radius, math.pi), (r.right - radius, r.bottom - radius, -math.pi / 2)):
             pygame.draw.arc(self.surf, color, (cx - radius, cy - radius, radius * 2, radius * 2), a0, a0 + math.pi / 2, 2)
 
+    EDGE = 14    # a button this close to the screen's edge also takes taps right out to the edge
+
+    def hit_rect(self, rect):
+        """The area that answers a tap. Buttons near the screen's edge reach out to it, since
+        the case's frame makes the last few pixels hard to press (the ✕ in a corner, say)."""
+        r = pygame.Rect(rect)
+        if r.left <= self.EDGE:
+            r.width += r.left
+            r.left = 0
+        if r.top <= self.EDGE:
+            r.height += r.top
+            r.top = 0
+        if W - r.right <= self.EDGE:
+            r.width = W - r.left
+        if H - r.bottom <= self.EDGE:
+            r.height = H - r.top
+        return r
+
     def hit(self, rect, fn, enabled=True):
         self.hits.append((pygame.Rect(rect), fn, enabled))
 
@@ -975,7 +993,7 @@ class App:
         elif ev.type == pygame.MOUSEBUTTONUP and ev.button == 1:
             if self.press and not self.dragging:
                 for rect, fn, enabled in reversed(self.hits):
-                    if rect.collidepoint(ev.pos):
+                    if self.hit_rect(rect).collidepoint(ev.pos):
                         if enabled:
                             fn()
                         break
